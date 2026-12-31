@@ -24,6 +24,7 @@ import {
   getNightPremiumGross,
   getNightHoursInInterval,
   getDoublePayExtraGross,
+  countBasePayShiftsInMonth,
   isHolidayDateStr,
   isHolidayDayNumber,
   normalizeOvertimeDates,
@@ -144,11 +145,25 @@ test('цикл 2/2/2/2: 2 дневные, 2 выходных, 2 ночные, 2 
   const hourlyJan = 150_900 / 120;
   closeTo(nightShift.nightPayGross, 8 * hourlyJan * NIGHT_RATE);
   closeTo(nightShift.nightPayGross, 8 * getNightHourlyRate(pattern, 2027, 0));
-  // В январе 2027 стартуют 15 смен, оклад делится между ними поровну.
-  closeTo(nightShift.basePayGross, 150_900 / 15);
-  closeTo(nightShift.grossPay, 150_900 / 15 + 8 * hourlyJan * NIGHT_RATE);
+  // В январе 2027 по графику 15 смен, из них 4 праздничных (1, 4, 5, 8 января).
+  // Оклад делится только между 11 обычными сменами; праздничные получают лишь ×2.
+  assert.equal(countShiftsInMonth(pattern, 2027, 0), 15);
+  assert.equal(countBasePayShiftsInMonth(pattern, 2027, 0), 11);
+  closeTo(nightShift.basePayGross, 150_900 / 11);
+  closeTo(nightShift.grossPay, 150_900 / 11 + 8 * hourlyJan * NIGHT_RATE);
   closeTo(nightShift.pay, nightShift.grossPay * (1 - NDFL_RATE));
-  assert.equal(nightShift.monthShiftCount, 15);
+  assert.equal(nightShift.monthShiftCount, 11);
+
+  // Праздничная ночная смена 4 января: только ×2 и ночная доплата, без окладной доли сверху.
+  const holidayNight = getShiftOnDay(pattern, dayNumberFromDateStr('2027-01-04'));
+  assert.equal(holidayNight.isNight, true);
+  assert.equal(holidayNight.isHoliday, true);
+  assert.equal(holidayNight.doublePay, true);
+  assert.equal(holidayNight.basePayGross, 0);
+  closeTo(holidayNight.nightPayGross, 8 * hourlyJan * NIGHT_RATE);
+  closeTo(holidayNight.extraPayGross, 2 * CREDITED_SHIFT_HOURS * hourlyJan);
+  closeTo(holidayNight.grossPay, 8 * hourlyJan * NIGHT_RATE + 2 * CREDITED_SHIFT_HOURS * hourlyJan);
+  closeTo(holidayNight.pay, holidayNight.grossPay * (1 - NDFL_RATE));
 
   // 2/2 без ночных смен остаётся прежним циклом.
   const plainPattern = { ...baseSalary, anchorDate: '2026-12-31' };
@@ -412,28 +427,31 @@ test('праздничные дни по ст. 112 ТК РФ: только фи�
   assert.equal(isHolidayDateStr('bad'), false);
 });
 
-test('праздник по ТК: смена оплачивается ×2 за 11,25 ч сверх оклада', () => {
+test('праздник по ТК: смена оплачивается ×2 за 11,25 ч без оклада сверху', () => {
   const settings = { ...baseSalary, anchorDate: '2026-06-12', shiftStart: '08:00', workDays: 2, restDays: 2 };
-  // Июнь 2026: норма 167 ч, по фазе цикла 2/2 в месяце 15 смен.
+  // Июнь 2026: норма 167 ч, по фазе цикла 2/2 в месяце 15 смен, из них 1 праздничная (12 июня).
+  // Оклад делится только между 14 обычными сменами; праздничная получает лишь ×2.
   assert.equal(countShiftsInMonth(settings, 2026, 5), 15);
-  const base = 150_900 / 15;
+  assert.equal(countBasePayShiftsInMonth(settings, 2026, 5), 14);
+  const base = 150_900 / 14;
   const extra = 2 * CREDITED_SHIFT_HOURS * (150_900 / 167);
   const holiday = getShiftOnDay(settings, dayNumberFromDateStr('2026-06-12'));
   assert.equal(holiday.isHoliday, true);
   assert.equal(holiday.doublePay, true);
   assert.equal(holiday.isOvertime, false);
   assert.equal(holiday.isManual, false);
-  closeTo(holiday.basePayGross, base);
+  assert.equal(holiday.basePayGross, 0);
   closeTo(holiday.extraPayGross, extra);
   closeTo(holiday.extraPayGross, 20_330.838_323, 0.001);
-  closeTo(holiday.grossPay, base + extra);
-  closeTo(holiday.pay, (base + extra) * 0.87);
+  closeTo(holiday.grossPay, extra);
+  closeTo(holiday.pay, extra * 0.87);
   closeTo(getDoublePayExtraGross(settings, 2026, 5), holiday.extraPayGross);
 
-  // Соседняя смена 13 июня — обычная, без доплаты.
+  // Соседняя обычная смена 13 июня получает долю оклада, но без праздничной доплаты.
   const usual = getShiftOnDay(settings, dayNumberFromDateStr('2026-06-13'));
   assert.equal(usual.isHoliday, false);
   assert.equal(usual.extraPayGross, 0);
+  closeTo(usual.basePayGross, base);
   closeTo(usual.pay, base * 0.87);
 
   // Праздник в выходной по графику сам по себе смену не создаёт.
@@ -458,17 +476,17 @@ test('праздник по ТК: смена оплачивается ×2 за 1
   // Праздничная доплата входит в «сегодня» и «за месяц» и растёт пропорционально времени смены.
   const mid = local(2026, 6, 12, 14, 0);
   const parts = getEarnedPartsForShift(holiday, mid);
-  closeTo(parts.baseGross, base / 2);
+  assert.equal(parts.baseGross, 0);
   closeTo(parts.extraGross, extra / 2);
-  closeTo(parts.gross, (base + extra) / 2);
-  closeTo(parts.net, ((base + extra) / 2) * 0.87);
-  closeTo(getEarnedForShift(holiday, mid), ((base + extra) / 2) * 0.87);
-  closeTo(getEarnedToday(settings, mid), ((base + extra) / 2) * 0.87);
+  closeTo(parts.gross, extra / 2);
+  closeTo(parts.net, (extra / 2) * 0.87);
+  closeTo(getEarnedForShift(holiday, mid), (extra / 2) * 0.87);
+  closeTo(getEarnedToday(settings, mid), (extra / 2) * 0.87);
+  // В июне после старта 12-го числа 10 смен: 9 обычных (по 1/14 оклада) и праздничная 12 июня.
   const stats = getMonthStats(settings, 2026, 5, mid);
-  closeTo(stats.earned, ((base + extra) / 2) * 0.87);
-  // В июне после старта 12-го числа по графику остаётся 10 смен, а оклад делится на 15 смен фазы месяца.
-  closeTo(stats.grossPlanned, base * 10 + extra);
-  closeTo(stats.grossEarned, (base + extra) / 2);
+  closeTo(stats.earned, (extra / 2) * 0.87);
+  closeTo(stats.grossPlanned, base * 9 + extra);
+  closeTo(stats.grossEarned, extra / 2);
   assert.equal(stats.shiftCount, 10);
 });
 
@@ -482,21 +500,23 @@ test('переработка ×2 и ручные правки графика: у
   assert.equal(Math.round(decExtra), 19_291); // как в расчётном листе за октябрь
 
   // 31 декабря 2026 — плановая дневная смена; отмечаем её переработкой.
+  // Праздничная/переработочная смена получает только ×2, без окладной доли сверху.
   const dec31 = getShiftOnDay(mark(['2026-12-31']), dayNumberFromDateStr('2026-12-31'));
   assert.equal(dec31.isOvertime, true);
   assert.equal(dec31.doublePay, true);
   assert.equal(dec31.isHoliday, false);
-  const decBase = 150_900 / 15;
+  const decBase = 150_900 / 15; // доля обычной смены в декабре, когда она не отмечена
   closeTo(decBase, 10_060);
-  closeTo(dec31.basePayGross, decBase);
+  assert.equal(dec31.basePayGross, 0);
   closeTo(dec31.extraPayGross, decExtra);
-  closeTo(dec31.grossPay, decBase + decExtra);
-  closeTo(dec31.pay, (decBase + decExtra) * 0.87);
+  closeTo(dec31.grossPay, decExtra);
+  closeTo(dec31.pay, decExtra * 0.87);
 
-  // Без отметки та же смена считается обычной.
+  // Без отметки та же смена считается обычной и получает 1/15 оклада.
   const plain = getShiftOnDay(base, dayNumberFromDateStr('2026-12-31'));
   assert.equal(plain.isOvertime, false);
   assert.equal(plain.extraPayGross, 0);
+  closeTo(plain.basePayGross, decBase);
   closeTo(plain.pay, decBase * 0.87);
 
   // Добавляем смену в выходной 10 января 2027 (воскресенье, не праздник): в январе становится 16 смен.
@@ -511,37 +531,43 @@ test('переработка ×2 и ручные правки графика: у
   assert.equal(added.start.getHours(), 7);
   assert.equal(added.end.getHours(), 19);
   assert.equal(countShiftsInMonth(addedSettings, 2027, 0), 16);
-  const janBase16 = 150_900 / 16;
-  closeTo(added.basePayGross, janBase16);
-  closeTo(added.pay, janBase16 * 0.87);
-  // В обычном январе 15 смен, и базовая доля каждой — 1/15 оклада.
+  // Из 16 смен января 4 праздничные, значит оклад делится на 12 обычных смен.
+  assert.equal(countBasePayShiftsInMonth(addedSettings, 2027, 0), 12);
+  const janBase = 150_900 / 12;
+  closeTo(added.basePayGross, janBase);
+  closeTo(added.pay, janBase * 0.87);
+  // В обычном январе 15 смен, из них 4 праздничных; оклад делится на 11 обычных.
   assert.equal(countShiftsInMonth(base, 2027, 0), 15);
+  assert.equal(countBasePayShiftsInMonth(base, 2027, 0), 11);
   assert.equal(getShiftOnDay(base, restDay), null);
 
-  // Добавленную смену можно отметить переработкой: окладная доля + ×2 сверх оклада.
+  // Добавленную смену можно отметить переработкой: тогда она получает только ×2,
+  // а оклад делится на 11 оставшихся обычных смен.
   const addedOvertimeSettings = { ...addedSettings, overtimeDates: ['2027-01-10'] };
+  assert.equal(countBasePayShiftsInMonth(addedOvertimeSettings, 2027, 0), 11);
   const addedOvertime = getShiftOnDay(addedOvertimeSettings, restDay);
   assert.equal(addedOvertime.isOvertime, true);
+  assert.equal(addedOvertime.basePayGross, 0);
   assert.equal(addedOvertime.extraPayGross, janExtra);
-  closeTo(addedOvertime.grossPay, janBase16 + janExtra);
-  closeTo(addedOvertime.pay, (janBase16 + janExtra) * 0.87);
+  closeTo(addedOvertime.grossPay, janExtra);
+  closeTo(addedOvertime.pay, janExtra * 0.87);
   const halfNow = local(2027, 1, 10, 13, 0);
   const half = getEarnedPartsForShift(addedOvertime, halfNow);
-  closeTo(half.baseGross, janBase16 / 2);
+  assert.equal(half.baseGross, 0);
   closeTo(half.extraGross, janExtra / 2);
-  closeTo(half.gross, (janBase16 + janExtra) / 2);
-  closeTo(half.net, ((janBase16 + janExtra) / 2) * 0.87);
-  closeTo(getEarnedToday(addedOvertimeSettings, halfNow), ((janBase16 + janExtra) / 2) * 0.87);
+  closeTo(half.gross, janExtra / 2);
+  closeTo(half.net, (janExtra / 2) * 0.87);
+  closeTo(getEarnedToday(addedOvertimeSettings, halfNow), (janExtra / 2) * 0.87);
 
-  // Ночная смена, добавленная в выходной, получает ночную доплату.
+  // Ночная смена, добавленная в выходной (обычная, не переработка), получает окладную долю и ночную доплату.
   const addedNight = getShiftOnDay({ ...base, scheduleOverrides: { '2027-01-10': 'night' } }, restDay);
   assert.equal(addedNight.type, 'night');
   assert.equal(addedNight.isNight, true);
   assert.equal(addedNight.start.getHours(), 20);
   closeTo(addedNight.nightHours, 8);
   closeTo(addedNight.nightPayGross, 8 * (150_900 / 120) * 0.4);
-  closeTo(addedNight.basePayGross, janBase16);
-  closeTo(addedNight.pay, (janBase16 + 8 * (150_900 / 120) * 0.4) * 0.87);
+  closeTo(addedNight.basePayGross, janBase);
+  closeTo(addedNight.pay, (janBase + 8 * (150_900 / 120) * 0.4) * 0.87);
 
   // Удаление плановой смены: 30 декабря в декабрьском графике 2/2 (старт 1 декабря) — выходной.
   const decFull = { ...base, anchorDate: '2026-12-01' };
@@ -559,18 +585,21 @@ test('переработка ×2 и ручные правки графика: у
   // Отметка переработки на удалённой смене ничего не создаёт.
   assert.equal(getShiftOnDay({ ...decWithout30, overtimeDates: ['2026-12-30'] }, dayNumberFromDateStr('2026-12-30')), null);
 
-  // Праздник + добавленная смена: 2 января 2027 — праздник по ТК; смена оплачивается ×2.
+  // Праздник + добавленная смена: 2 января 2027 — праздник по ТК; смена оплачивается только ×2.
   const jan2 = getShiftOnDay({ ...base, scheduleOverrides: { '2027-01-02': 'day' } }, dayNumberFromDateStr('2027-01-02'));
   assert.equal(jan2.isHoliday, true);
   assert.equal(jan2.doublePay, true);
   assert.equal(jan2.isManual, true);
   assert.equal(jan2.extraPayGross, janExtra);
-  closeTo(jan2.basePayGross, janBase16);
+  assert.equal(jan2.basePayGross, 0);
+  closeTo(jan2.grossPay, janExtra);
+  closeTo(jan2.pay, janExtra * 0.87);
 
-  // 1 января 2027 — праздник; отметка переработки не удваивает доплату второй раз.
+  // 1 января 2027 — праздник; отметка переработки не удваивает доплату второй раз и не добавляет оклад.
   const jan1 = getShiftOnDay(mark(['2027-01-01']), dayNumberFromDateStr('2027-01-01'));
   assert.equal(jan1.isHoliday, true);
   assert.equal(jan1.isOvertime, true);
+  assert.equal(jan1.basePayGross, 0);
   assert.equal(jan1.extraPayGross, janExtra);
 
   // Январь 2027: 15 плановых смен + 1 добавленная; праздничные смены 1, 4, 5 и 8 января.
@@ -596,15 +625,17 @@ test('переработка ×2 и ручные правки графика: у
     null
   );
 
-  // Отмеченная ночная смена получает и ночную доплату, и ×2.
+  // Отмеченная ночная смена получает ночную доплату и ×2, но без окладной доли сверху.
   const nightBase = { ...baseSalary, anchorDate: '2026-12-31', shiftStart: '07:00', workDays: 2, restDays: 2, nightDays: 2, nightRestDays: 2 };
   const markedNight = getShiftOnDay({ ...nightBase, overtimeDates: ['2027-01-12'] }, dayNumberFromDateStr('2027-01-12'));
   assert.equal(markedNight.isNight, true);
   assert.equal(markedNight.isOvertime, true);
+  assert.equal(markedNight.basePayGross, 0);
   closeTo(markedNight.nightHours, 8);
   closeTo(markedNight.nightPayGross, 8 * (150_900 / 120) * 0.4);
   closeTo(markedNight.extraPayGross, janExtra);
-  closeTo(markedNight.grossPay, 150_900 / 15 + 8 * (150_900 / 120) * 0.4 + janExtra);
+  closeTo(markedNight.grossPay, 8 * (150_900 / 120) * 0.4 + janExtra);
+  closeTo(markedNight.pay, (8 * (150_900 / 120) * 0.4 + janExtra) * 0.87);
 });
 
 test('районный коэффициент умножает оклад и ночную доплату', () => {
@@ -703,17 +734,27 @@ test('первый неполный месяц: одна смена не пол�
   closeTo(dec.earned, expectedNet);
   closeTo(getEarnedForShift(dec31, now), expectedNet);
 
-  // Смена 1 января 2027 стоит столько же окладом, но 1 января — праздник по ст. 112 ТК,
-  // поэтому сверх оклада начисляется доплата ×2 за 11,25 ч по ставке января (норма 120 ч).
+  // 1 января 2027 — праздник по ст. 112 ТК. Смена оплачивается только ×2 за 11,25 ч
+  // по ставке января (норма 120 ч), без окладной доли сверху. Оклад делится на 11 обычных смен января.
+  assert.equal(countBasePayShiftsInMonth(settings, 2027, 0), 11);
   const jan1 = getNextShift(settings, now);
   assert.equal(localDateStr(jan1.start), '2027-01-01');
   assert.equal(jan1.isHoliday, true);
   assert.equal(jan1.doublePay, true);
-  closeTo(jan1.basePayGross, 150_900 / 15);
+  assert.equal(jan1.basePayGross, 0);
   closeTo(jan1.extraPayGross, 2 * 11.25 * (150_900 / 120));
   closeTo(jan1.extraPayGross, 28_293.75);
-  closeTo(jan1.pay, (150_900 / 15 + 28_293.75) * 0.87);
-  closeTo(jan1.pay, 33_367.7625);
+  closeTo(jan1.grossPay, 28_293.75);
+  closeTo(jan1.pay, 28_293.75 * 0.87);
+  closeTo(jan1.pay, 24_615.5625);
+  // Обычная смена января получает 1/11 оклада.
+  const janRegular = getShiftOnDay(settings, dayNumberFromDateStr('2027-01-12'));
+  closeTo(janRegular.basePayGross, 150_900 / 11);
+  closeTo(janRegular.pay, (150_900 / 11) * 0.87);
+  // План января целиком: оклад + 4 праздничных смены ×2.
+  const janPlan = getMonthStats(settings, 2027, 0, now);
+  closeTo(janPlan.grossPlanned, 150_900 + 4 * 28_293.75);
+  closeTo(janPlan.planned, (150_900 + 4 * 28_293.75) * 0.87);
 
   // В полном месяце сумма окладных частей всех смен всё равно равна окладу.
   const full = { ...settings, anchorDate: '2026-12-01' };

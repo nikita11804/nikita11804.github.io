@@ -49,6 +49,10 @@
   --double-2: #DBD2FF;
   --double-soft: rgba(183, 166, 255, 0.09);
   --double-line: rgba(183, 166, 255, 0.26);
+  --double-night: #FF8FB8;
+  --double-night-2: #FFC0D6;
+  --double-night-soft: rgba(255, 143, 184, 0.1);
+  --double-night-line: rgba(255, 143, 184, 0.3);
   --danger: #FF8377;
   --danger-soft: rgba(255, 131, 119, 0.1);
   --font: 'Manrope', -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', sans-serif;
@@ -872,6 +876,15 @@ h1, h2, h3, p {
   color: var(--double-2);
 }
 
+.week-day.is-double-night {
+  border-color: var(--double-night-line);
+  background: var(--double-night-soft);
+}
+
+.week-day.is-double-night .week-time {
+  color: var(--double-night-2);
+}
+
 .week-day.is-today {
   border-color: rgba(200, 245, 96, 0.48);
   background: rgba(200, 245, 96, 0.115);
@@ -1247,6 +1260,15 @@ h1, h2, h3, p {
   color: var(--double-2);
 }
 
+.cal-day.is-double-night {
+  border-color: var(--double-night-line);
+  background: var(--double-night-soft);
+}
+
+.cal-day.is-double-night .cal-time {
+  color: var(--double-night-2);
+}
+
 .cal-day.is-holiday:not(.is-selected) .cal-num {
   color: #FFCF8A;
 }
@@ -1306,6 +1328,10 @@ h1, h2, h3, p {
 
 .day-detail.is-double {
   border-color: var(--double-line);
+}
+
+.day-detail.is-double-night {
+  border-color: var(--double-night-line);
 }
 
 .day-detail.is-active {

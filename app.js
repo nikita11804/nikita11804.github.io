@@ -40,7 +40,7 @@ import {
    ========================================================================== */
 
 const STORAGE_KEY = 'smena.settings.v1';
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.2.1';
 const TICK_MS = 100;
 
 const WORK_MIN = 1;
@@ -539,6 +539,7 @@ function renderNow(now = new Date()) {
       if (day.shift) dayClasses.push('is-work');
       if (day.shift && day.shift.isNight) dayClasses.push('is-night');
       if (day.shift && day.shift.doublePay) dayClasses.push('is-double');
+      if (day.shift && day.shift.doublePay && day.shift.isNight) dayClasses.push('is-double-night');
       if (isToday) dayClasses.push('is-today');
       return `
         <button class="${dayClasses.join(' ')}" type="button"
@@ -695,7 +696,7 @@ function buildDayActionsHtml(dayNumber, dateStr, shift) {
     buttons.push('<button class="detail-action is-link" type="button" data-action="reset-shift">Вернуть по графику</button>');
   }
   const actionsHint = settings.rateMode === 'salary' && isHolidayDateStr(dateStr)
-    ? '<p class="detail-action-hint">Праздник по ст. 112 ТК: смена в этот день оплачивается ×2 сверх оклада.</p>'
+    ? '<p class="detail-action-hint">Праздник по ст. 112 ТК: смена в этот день оплачивается ×2 за 11,25 ч — без оклада сверху.</p>'
     : '';
   return `<div class="detail-actions" aria-label="Редактирование графика">${buttons.join('')}</div>${actionsHint}`;
 }
@@ -781,7 +782,9 @@ function buildDayDetailHtml(dayNumber, dateStr, now) {
   if (shift.grossPay > 0 && hasBreakdown) {
     const rows = [];
     if (settings.rateMode === 'salary') {
-      rows.push(`<div class="breakdown-row"><span>Оклад за смену</span><span id="detail-base">${formatMoney(parts.baseGross)}</span></div>`);
+      if (shift.basePayGross > 0) {
+        rows.push(`<div class="breakdown-row"><span>Оклад за смену</span><span id="detail-base">${formatMoney(parts.baseGross)}</span></div>`);
+      }
       if (shift.nightPayGross > 0) {
         rows.push(`<div class="breakdown-row"><span>Ночные ${formatHours(shift.nightHours)}</span><span id="detail-night">${formatMoney(parts.nightGross)}</span></div>`);
       }
@@ -816,7 +819,7 @@ function buildDayDetailHtml(dayNumber, dateStr, now) {
   }
 
   return `
-    <section class="day-detail card${status === 'active' ? ' is-active' : ''}${shift.isNight ? ' is-night' : ''}${shift.doublePay ? ' is-double' : ''}" id="day-detail" data-shift-status="${status}">
+    <section class="day-detail card${status === 'active' ? ' is-active' : ''}${shift.isNight ? ' is-night' : ''}${shift.doublePay ? ' is-double' : ''}${shift.doublePay && shift.isNight ? ' is-double-night' : ''}" id="day-detail" data-shift-status="${status}">
       <div class="detail-top">
         <div>
           <p class="detail-date-label">${eyebrow}</p>
@@ -892,6 +895,7 @@ function renderSchedule(now = new Date()) {
     if (shift) classes.push('is-work');
     if (shift && shift.isNight) classes.push('is-night');
     if (shift && shift.doublePay) classes.push('is-double');
+    if (shift && shift.doublePay && shift.isNight) classes.push('is-double-night');
     if (holiday) classes.push('is-holiday');
     if (isToday) classes.push('is-today');
     if (isSelected) classes.push('is-selected');
@@ -1554,7 +1558,7 @@ function updateSetupHints() {
   setupEls.cycleHint.textContent = cycleText;
 
   if (draft.rateMode === 'salary') {
-    setupEls.holidayHint.textContent = `Праздники по ст. 112 ТК и переработки, отмеченные в графике, оплачиваются сверх оклада: ×2 за ${String(CREDITED_SHIFT_HOURS).replace('.', ',')} ч по часовой ставке месяца. Смены можно удалять и добавлять вручную в разделе «График».`;
+    setupEls.holidayHint.textContent = `Праздник по ст. 112 ТК и отмеченная переработка оплачиваются ×2 за ${String(CREDITED_SHIFT_HOURS).replace('.', ',')} ч по часовой ставке месяца — без окладной доли сверху. Оклад делится между остальными сменами. Смены можно удалять и добавлять вручную в разделе «График».`;
   } else {
     setupEls.holidayHint.textContent = 'Праздничные доплаты ×2 и ночные действуют в режиме «Оклад». Смены можно удалять и добавлять вручную в разделе «График».';
   }

@@ -377,6 +377,28 @@ export function countShiftsInMonth(settings, year, monthIndex) {
   return count;
 }
 
+/**
+ * Сколько в месяце смен, между которыми делится оклад: все плановые и добавленные смены,
+ * кроме праздничных и отмеченных переработкой — они оплачиваются только ×2 и не получают
+ * окладную долю сверху. Дни до старта графика считаются обычными сменами фазы.
+ * Может вернуть 0, если все смены месяца двойные.
+ */
+export function countBasePayShiftsInMonth(settings, year, monthIndex) {
+  const s = normalizeSettings(settings);
+  const anchorDay = dayNumberFromDateStr(s.anchorDate);
+  const total = daysInMonth(year, monthIndex);
+  let count = 0;
+  for (let day = 1; day <= total; day += 1) {
+    const dayNumber = dayNumberFromParts(year, monthIndex + 1, day);
+    if (!monthShiftType(s, anchorDay, dayNumber)) continue;
+    const beforeStart = dayNumber < anchorDay;
+    const dateStr = dateStrFromParts(year, monthIndex + 1, day);
+    const isDouble = !beforeStart && s.rateMode === 'salary' && (isHolidayDateStr(dateStr) || s.overtimeDates.includes(dateStr));
+    if (!isDouble) count += 1;
+  }
+  return count;
+}
+
 /** Тип смены с учётом ручной правки (для дней после старта графика). */
 function effectiveShiftType(s, anchorDay, dayNumber) {
   if (dayNumber < anchorDay) return null;
@@ -468,19 +490,15 @@ export function getNightPremiumGross(settings, from, to) {
   );
 }
 
-function getShiftPayParts(s, start, end, monthShiftCount) {
+function getShiftNightParts(s, start, end) {
   const nightHours = getNightHoursInInterval(start, end);
-  if (s.rateMode === 'salary') {
-    const basePayGross = monthShiftCount > 0 ? getMonthlyBaseGross(s) / monthShiftCount : 0;
-    const nightSegments = getNightSegmentsForInterval(s, start, end);
-    const nightPayGross = nightSegments.reduce(
-      (sum, segment) => sum + (segment.endMs - segment.startMs) * segment.ratePerMs,
-      0
-    );
-    return { basePayGross, nightSegments, nightPayGross, nightHours };
-  }
-  const flatGross = s.rateMode === 'hour' ? s.rate * (s.shiftDurationMin / 60) : s.rate;
-  return { basePayGross: flatGross, nightSegments: [], nightPayGross: 0, nightHours };
+  if (s.rateMode !== 'salary') return { nightSegments: [], nightPayGross: 0, nightHours };
+  const nightSegments = getNightSegmentsForInterval(s, start, end);
+  const nightPayGross = nightSegments.reduce(
+    (sum, segment) => sum + (segment.endMs - segment.startMs) * segment.ratePerMs,
+    0
+  );
+  return { nightSegments, nightPayGross, nightHours };
 }
 
 /** Сколько на руки платят за одну полную смену (для оклада нужен номер дня). */
@@ -500,10 +518,12 @@ export function getShiftPay(settings, dayNumber = null) {
  * pay — сумма на руки; grossPay — до НДФЛ; basePayGross — окладная часть;
  * nightPayGross — ночная доплата; extraPayGross — доплата ×2 за праздник или переработку.
  *
- * В окладном режиме праздник по ст. 112 ТК или отметка «переработка» дают доплату
- * ×2 за 11,25 ч сверх оклада. Ручные правки графика (scheduleOverrides) могут удалить
- * плановую смену или добавить дневную/ночную смену; добавленная смена входит в число
- * смен месяца, между которыми делится оклад.
+ * В окладном режиме праздник по ст. 112 ТК или отметка «переработка» дают оплату ×2
+ * за 11,25 ч по часовой ставке месяца — без окладной доли сверху. Оклад делится только
+ * между остальными (обычными) сменами месяца, поэтому за полный месяц его сумма
+ * сохраняется. Ручные правки графика (scheduleOverrides) могут удалить плановую смену
+ * или добавить дневную/ночную; добавленная обычная смена входит в число смен, между
+ * которыми делится оклад.
  */
 export function getShiftOnDay(settings, dayNumber) {
   const s = normalizeSettings(settings);
@@ -521,10 +541,26 @@ export function getShiftOnDay(settings, dayNumber) {
 
   const start = localDateTime(dateStr, isNight ? s.nightStart : s.shiftStart);
   const end = new Date(start.getTime() + s.shiftDurationMin * MINUTE_MS);
-  const monthShiftCount = s.rateMode === 'salary' ? countShiftsInMonth(s, start.getFullYear(), start.getMonth()) : 0;
-  const parts = getShiftPayParts(s, start, end, monthShiftCount);
+  const night = getShiftNightParts(s, start, end);
+
+  let basePayGross = 0;
+  let monthShiftCount = 0;
+  if (s.rateMode === 'salary') {
+    const month = start.getMonth();
+    const year = start.getFullYear();
+    const regularCount = countBasePayShiftsInMonth(s, year, month);
+    const allCount = countShiftsInMonth(s, year, month);
+    // Праздничная/переработочная смена не получает окладную долю: она оплачивается только ×2.
+    // Если в месяце вообще нет обычных смен, оклад распределяется между двойными, чтобы не потерять его.
+    if (!doublePay) basePayGross = regularCount > 0 ? getMonthlyBaseGross(s) / regularCount : 0;
+    else if (regularCount === 0) basePayGross = allCount > 0 ? getMonthlyBaseGross(s) / allCount : 0;
+    monthShiftCount = regularCount > 0 ? regularCount : allCount;
+  } else {
+    basePayGross = s.rateMode === 'hour' ? s.rate * (s.shiftDurationMin / 60) : s.rate;
+  }
+
   const extraPayGross = doublePay ? getDoublePayExtraGross(s, start.getFullYear(), start.getMonth()) : 0;
-  const grossPay = parts.basePayGross + parts.nightPayGross + extraPayGross;
+  const grossPay = basePayGross + night.nightPayGross + extraPayGross;
   const pay = netFromGross(s, grossPay);
 
   return {
@@ -538,10 +574,10 @@ export function getShiftOnDay(settings, dayNumber) {
     doublePay,
     start,
     end,
-    nightHours: parts.nightHours,
-    nightSegments: parts.nightSegments,
-    basePayGross: parts.basePayGross,
-    nightPayGross: parts.nightPayGross,
+    nightHours: night.nightHours,
+    nightSegments: night.nightSegments,
+    basePayGross,
+    nightPayGross: night.nightPayGross,
     extraPayGross,
     grossPay,
     pay,

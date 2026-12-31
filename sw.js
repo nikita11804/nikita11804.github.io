@@ -1,5 +1,5 @@
 /* Смена — офлайн-кэш приложения */
-const CACHE_NAME = 'smena-v1.2.0';
+const CACHE_NAME = 'smena-v1.2.1';
 
 const APP_SHELL = [
   './',

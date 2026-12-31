@@ -876,6 +876,34 @@ test('оклад, районный коэффициент, НДФЛ и смен�
     assert.equal(nov.workDays, 15);
     assert.equal(nov.nightDays, 7);
 
+    // Январь 2027: праздничные ночные смены (1 и 2 января) — отдельный цвет, не как праздничные дневные.
+    await page.click('[data-month-delta="1"]');
+    await wait(page, 260);
+    await page.click('[data-month-delta="1"]');
+    await wait(page, 320);
+    const janColors = await page.evaluate(() => {
+      const color = (selector) => {
+        const el = document.querySelector(selector);
+        return el ? getComputedStyle(el).color : null;
+      };
+      return {
+        heading: document.querySelector('.view-head h1')?.textContent.replace(/\s+/g, ' ').trim(),
+        double: document.querySelectorAll('.cal-day.is-double').length,
+        doubleNight: document.querySelectorAll('.cal-day.is-double-night').length,
+        holiday: document.querySelectorAll('.cal-day.is-holiday').length,
+        dayDoubleColor: color('.cal-day.is-double:not(.is-double-night) .cal-time'),
+        nightDoubleColor: color('.cal-day.is-double-night .cal-time'),
+        nightRegularColor: color('.cal-day.is-night:not(.is-double) .cal-time'),
+      };
+    });
+    assert.equal(janColors.heading, 'Январь 2027');
+    assert.equal(janColors.double, 4);
+    assert.equal(janColors.doubleNight, 2);
+    assert.equal(janColors.holiday, 8);
+    assert.ok(janColors.dayDoubleColor && janColors.nightDoubleColor && janColors.nightRegularColor);
+    assert.notEqual(janColors.nightDoubleColor, janColors.dayDoubleColor);
+    assert.notEqual(janColors.nightDoubleColor, janColors.nightRegularColor);
+
     // Настройки: сводка по окладу, НДФЛ и ночным сменам.
     await page.click('#header-settings');
     await wait(page, 300);
@@ -963,9 +991,9 @@ test('регрессия: смена 31 декабря при старте гр�
     assert.match(home.left, /^Прошло 9 ч 41 мин$/);
     assert.match(home.right, /^Осталось 2 ч 18 мин$/);
     assert.match(home.next, /пятница, 1 января 2027/);
-    // 1 января 2027 — праздник по ст. 112 ТК: к окладной доле добавляется ×2 за 11,25 ч по ставке января.
+    // 1 января 2027 — праздник по ст. 112 ТК: смена оплачивается только ×2 за 11,25 ч по ставке января.
     assert.match(home.next, /СЛЕДУЮЩАЯ СМЕНА · ПРАЗДНИК ×2/);
-    assert.match(norm(home.next), /07:00 — 19:00 · 33 367,76 ₽/);
+    assert.match(norm(home.next), /07:00 — 19:00 · 24 615,56 ₽/);
     assert.equal(home.overflowX, 0);
     assert.ok(home.heroOverflow <= 1, `heroOverflow=${home.heroOverflow}`);
 
@@ -997,8 +1025,8 @@ test('регрессия: смена 31 декабря при старте гр�
     assert.match(dec.detail, /НДФЛ 13%/);
     assert.doesNotMatch(dec.detail, /Ночные/);
 
-    // Январь 2027: 15 смен; 1, 4, 5 и 8 января — праздники по ТК и оплачиваются ×2 сверх оклада.
-    // План на руки: 150 900 + 4 × 28 293,75 = 264 075 ₽ до НДФЛ, то есть 229 745,25 ₽ на руки.
+    // Январь 2027: 15 смен; 1, 4, 5 и 8 января — праздники по ТК и оплачиваются только ×2 (без оклада сверху).
+    // План на руки: 150 900 (оклад по 11 обычным сменам) + 4 × 28 293,75 = 264 075 ₽ до НДФЛ, то есть 229 745,25 ₽.
     await page.click('[data-month-delta="1"]');
     await wait(page, 320);
     const jan = await page.evaluate(() => {
@@ -1026,12 +1054,11 @@ test('регрессия: смена 31 декабря при старте гр�
     assert.match(jan.detail, /Праздник ×2/i);
     assert.match(jan.detail, /Предстоит/);
     assert.match(jan.detail, /За смену на руки/);
-    assert.match(jan.detail, /33 367,76 ₽/);
-    assert.match(jan.detail, /Оклад за смену/);
-    assert.match(jan.detail, /10 060,00 ₽/);
+    assert.match(jan.detail, /24 615,56 ₽/);
+    assert.doesNotMatch(jan.detail, /Оклад за смену/);
     assert.match(jan.detail, /28 293,75 ₽/);
     assert.match(jan.detail, /НДФЛ 13%/);
-    assert.match(jan.detail, /4 985,99 ₽/);
+    assert.match(jan.detail, /3 678,19 ₽/);
     assert.doesNotMatch(jan.detail, /Переработка ×2/i);
     assert.deepEqual(pageLogs, []);
   } finally {
@@ -1074,6 +1101,7 @@ test('праздники по ТК, переработка ×2 и ручное �
     // 31 декабря: плановая смена. Отмечаем переработкой и снимаем отметку.
     const before = await detailAmount();
     assert.match(await detailText(), /Начислено на руки/);
+    assert.match(await detailText(), /Оклад за смену/);
     assert.equal(await page.locator('#day-detail [data-action="toggle-overtime"]').isVisible(), true);
     assert.equal(norm(await text(page, '#day-detail [data-action="toggle-overtime"]')), 'Переработка ×2');
     assert.equal(await page.locator('#day-detail [data-action="reset-shift"]').count(), 0);
@@ -1086,9 +1114,11 @@ test('праздники по ТК, переработка ×2 и ручное �
     let det = await detailText();
     assert.match(det, /Сейчас · переработка ×2/i);
     assert.match(det, /Переработка ×2/);
-    assert.match(det, /20 605,\d\d ₽|20 6\d\d,\d\d ₽/); // ~7063 + 13 543 ₽ за отработанную часть двойной смены
+    // Отмеченная смена получает только ×2: за 9 ч 41 мин из 12 ч это ~13 543 ₽ на руки, без оклада сверху.
+    assert.match(det, /13 5\d\d,\d\d ₽/);
+    assert.doesNotMatch(det, /Оклад за смену/);
     const markedAmount = await detailAmount();
-    assert.ok(markedAmount > before + 13000 && markedAmount < before + 14000, `before=${before}, marked=${markedAmount}`);
+    assert.ok(markedAmount > before + 6000 && markedAmount < before + 6700, `before=${before}, marked=${markedAmount}`);
     assert.equal(norm(await text(page, '#day-detail [data-action="toggle-overtime"]')), 'Убрать переработку');
     await page.click('#day-detail [data-action="toggle-overtime"]');
     await wait(page, 320);
@@ -1097,11 +1127,12 @@ test('праздники по ТК, переработка ×2 и ручное �
     assert.deepEqual(saved.overtimeDates, []);
     assert.doesNotMatch(await detailText(), /Сейчас · переработка ×2/i);
     assert.equal(await page.locator('#day-detail .breakdown-row.is-extra').count(), 0);
+    assert.match(await detailText(), /Оклад за смену/);
     assert.equal(norm(await text(page, '#day-detail [data-action="toggle-overtime"]')), 'Переработка ×2');
     const unmarkedAmount = await detailAmount();
     assert.ok(unmarkedAmount > before - 1 && unmarkedAmount < before + 15, `before=${before}, unmarked=${unmarkedAmount}`);
 
-    // Январь 2027: 15 плановых смен, 4 из них — праздники по ТК (1, 4, 5, 8 января), они ×2 сверх оклада.
+    // Январь 2027: 15 плановых смен, 4 из них — праздники по ТК (1, 4, 5, 8 января), они ×2 за 11,25 ч без оклада сверху.
     await page.click('[data-month-delta="1"]');
     await wait(page, 320);
     const janCalendar = await page.evaluate(() => ({
@@ -1122,12 +1153,11 @@ test('праздники по ТК, переработка ×2 и ручное �
     assert.match(det, /ПРАЗДНИК ×2/);
     assert.match(det, /Предстоит/);
     assert.match(det, /За смену на руки/);
-    assert.match(det, /33 367,76 ₽/);
-    assert.match(det, /Оклад за смену/);
-    assert.match(det, /10 060,00 ₽/);
+    assert.match(det, /24 615,56 ₽/);
+    assert.doesNotMatch(det, /Оклад за смену/);
     assert.match(det, /28 293,75 ₽/);
     assert.match(det, /НДФЛ 13%/);
-    assert.match(det, /4 985,99 ₽/);
+    assert.match(det, /3 678,19 ₽/);
     assert.equal(await page.locator('#day-detail [data-action="toggle-overtime"]').count(), 0);
     assert.equal(await page.locator('#day-detail [data-action="remove-shift"]').isVisible(), true);
     assert.equal(await page.locator('#day-detail [data-action="reset-shift"]').count(), 0);
@@ -1148,9 +1178,10 @@ test('праздники по ТК, переработка ×2 и ручное �
     assert.match(det, /СМЕНА · ВРУЧНУЮ/);
     assert.match(det, /07:00 — 19:00/);
     assert.match(det, /За смену на руки/);
-    assert.match(det, /8 205,19 ₽/);
-    assert.match(det, /9 431,25 ₽/);
-    assert.match(det, /1 226,06 ₽/);
+    // В январе 16 смен, 4 праздничных; оклад делится на 12 обычных смен: 150 900 / 12 = 12 575 ₽ до НДФЛ.
+    assert.match(det, /10 940,25 ₽/);
+    assert.match(det, /12 575,00 ₽/);
+    assert.match(det, /1 634,75 ₽/);
     assert.deepEqual(await summary(), {
       label: 'План на месяц · на руки',
       amount: '229 745,25 ₽',
@@ -1168,10 +1199,11 @@ test('праздники по ТК, переработка ×2 и ручное �
     assert.deepEqual(saved.overtimeDates, ['2027-01-10']);
     det = await detailText();
     assert.match(det, /ПЕРЕРАБОТКА ×2 · ВРУЧНУЮ/);
-    assert.match(det, /32 820,75 ₽/);
+    // Переработка оплачивается только ×2: 28 293,75 ₽ до НДФЛ, 24 615,56 ₽ на руки; оклада сверху нет.
+    assert.match(det, /24 615,56 ₽/);
     assert.match(det, /28 293,75 ₽/);
-    assert.match(det, /9 431,25 ₽/);
-    assert.match(det, /4 904,25 ₽/);
+    assert.match(det, /3 678,19 ₽/);
+    assert.doesNotMatch(det, /Оклад за смену/);
     assert.deepEqual(await summary(), {
       label: 'План на месяц · на руки',
       amount: '254 360,81 ₽',
@@ -1199,7 +1231,9 @@ test('праздники по ТК, переработка ×2 и ручное �
     det = await detailText();
     assert.match(det, /СМЕНА Вторник, 12 января/);
     assert.match(det, /07:00 — 19:00/);
-    assert.match(det, /8 752,20 ₽/);
+    // Обычная смена января: 150 900 / 11 = 13 718,18 ₽ до НДФЛ → 11 934,82 ₽ на руки.
+    assert.match(det, /11 934,82 ₽/);
+    assert.match(det, /13 718,18 ₽/);
     await page.click('#day-detail [data-action="remove-shift"]');
     await wait(page, 320);
     assert.equal(norm(await text(page, '#toast')), 'Смена удалена');
@@ -1220,7 +1254,7 @@ test('праздники по ТК, переработка ×2 и ручное �
     assert.deepEqual(saved.scheduleOverrides, {});
     det = await detailText();
     assert.match(det, /07:00 — 19:00/);
-    assert.match(det, /8 752,20 ₽/);
+    assert.match(det, /11 934,82 ₽/);
     assert.match(await page.locator('.cal-day[data-day="12"]').getAttribute('class'), /is-work/);
     assert.deepEqual(await summary(), {
       label: 'План на месяц · на руки',
@@ -1385,7 +1419,7 @@ test('PWA: манифест, service worker, кэш и работа без се�
       const requests = await cache.keys();
       return { keys, count: requests.length, urls: requests.map((request) => new URL(request.url).pathname) };
     });
-    assert.deepEqual(cached.keys, ['smena-v1.2.0']);
+    assert.deepEqual(cached.keys, ['smena-v1.2.1']);
     assert.equal(cached.count, 15);
     for (const asset of ['/', '/index.html', '/styles.css', '/app.js', '/calc.js', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/apple-touch-icon.png']) {
       assert.ok(cached.urls.includes(asset), `в кэше нет ${asset}`);
