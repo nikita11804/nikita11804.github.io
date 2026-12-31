@@ -266,7 +266,12 @@ function patternTypeAt(s, anchorDay, dayNumber) {
   return cycle[index] === 'rest' ? null : cycle[index];
 }
 
-/** Сколько смен по графику начинается в месяце (для распределения оклада по сменам). */
+/**
+ * Сколько смен по графику приходится на календарный месяц.
+ * Считаются все дни месяца по фазе цикла от anchorDate, включая дни до даты старта:
+ * иначе в первом неполном месяце (например, старт 31 декабря) месячный оклад
+ * делился бы на одну смену и она стоила бы как весь оклад за месяц.
+ */
 export function countShiftsInMonth(settings, year, monthIndex) {
   const s = normalizeSettings(settings);
   const anchorDay = dayNumberFromDateStr(s.anchorDate);
@@ -274,7 +279,6 @@ export function countShiftsInMonth(settings, year, monthIndex) {
   let count = 0;
   for (let day = 1; day <= total; day += 1) {
     const dayNumber = dayNumberFromParts(year, monthIndex + 1, day);
-    if (dayNumber < anchorDay) continue;
     if (patternTypeAt(s, anchorDay, dayNumber)) count += 1;
   }
   return count;

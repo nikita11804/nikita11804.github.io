@@ -926,6 +926,144 @@ test('оклад, районный коэффициент, НДФЛ и смен�
   }
 });
 
+test('регрессия: смена 31 декабря при старте графика в этот день не стоит как весь месячный оклад', async () => {
+  const settings = {
+    rateMode: 'salary',
+    rate: 5000,
+    salary: 150900,
+    regionalCoefficient: 1,
+    taxEnabled: true,
+    workDays: 2,
+    restDays: 2,
+    nightDays: 0,
+    nightRestDays: 2,
+    shiftDurationMin: 720,
+    shiftStart: '07:00',
+    nightStart: '20:00',
+    anchorDate: '2026-12-31',
+  };
+  const { context, page, pageLogs } = await openPage({ parts: [2026, 12, 31, 16, 41, 0], settings });
+  try {
+    const home = await homeInfo(page);
+    assert.equal(home.state, 'СМЕНА ИДЁТ');
+    assert.equal(home.tag, '07:00 — 19:00');
+    assert.equal(home.kicker, 'Начислено за смену на руки');
+    assert.equal(home.meta, 'из 8 752,20 ₽ за смену');
+    // Декабрь 2026: 15 смен по циклу 2/2, значит смена стоит 150 900 / 15 × 0,87 = 8 752,20 ₽ на руки.
+    const hero = moneyNumber(home.hero);
+    assert.ok(hero > 7055 && hero < 7072, `hero=${hero}`);
+    assert.ok(moneyNumber(home.today) > 7055 && moneyNumber(home.today) < 7072, `today=${home.today}`);
+    assert.ok(moneyNumber(home.month) > 7055 && moneyNumber(home.month) < 7072, `month=${home.month}`);
+    assert.match(home.left, /^Прошло 9 ч 41 мин$/);
+    assert.match(home.right, /^Осталось 2 ч 18 мин$/);
+    assert.match(home.next, /пятница, 1 января 2027/);
+    assert.match(norm(home.next), /07:00 — 19:00 · 8 752,20 ₽/);
+    assert.equal(home.overflowX, 0);
+    assert.ok(home.heroOverflow <= 1, `heroOverflow=${home.heroOverflow}`);
+
+    // Декабрь: в календаре одна смена, план месяца — одна смена, а не весь оклад.
+    await page.click('.tab[data-tab="schedule"]');
+    await wait(page, 320);
+    const dec = await page.evaluate(() => {
+      const tc = (selector) => document.querySelector(selector)?.textContent?.replace(/\u00A0/g, ' ').replace(/\s+/g, ' ').trim() ?? null;
+      return {
+        heading: tc('.view-head h1'),
+        label: tc('.summary-label'),
+        summary: tc('.summary-amount'),
+        meta: tc('.summary-meta'),
+        workDays: document.querySelectorAll('.cal-day.is-work').length,
+        selectedDay: document.querySelector('.cal-day.is-selected')?.dataset.day,
+        detail: document.querySelector('#day-detail')?.innerText.replace(/\u00A0/g, ' ').replace(/\s+/g, ' ').trim(),
+      };
+    });
+    assert.equal(dec.heading, 'Декабрь 2026');
+    assert.equal(dec.label, 'Заработано с начала месяца · на руки');
+    assert.ok(moneyNumber(dec.summary) > 7055 && moneyNumber(dec.summary) < 7072, `summary=${dec.summary}`);
+    assert.equal(dec.meta, '1 смена, план 8 752,20 ₽');
+    assert.equal(dec.workDays, 1);
+    assert.equal(dec.selectedDay, '31');
+    assert.match(dec.detail, /Сейчас/i);
+    assert.match(dec.detail, /07:00 — 19:00/);
+    assert.match(dec.detail, /Начислено на руки/);
+    assert.match(dec.detail, /Оклад за смену/);
+    assert.match(dec.detail, /НДФЛ 13%/);
+    assert.doesNotMatch(dec.detail, /Ночные/);
+
+    // Январь 2027: 15 смен, план равен месячному окладу на руки — 131 283 ₽, смена 1 января стоит 8 752,20 ₽.
+    await page.click('[data-month-delta="1"]');
+    await wait(page, 320);
+    const jan = await page.evaluate(() => {
+      const tc = (selector) => document.querySelector(selector)?.textContent?.replace(/\u00A0/g, ' ').replace(/\s+/g, ' ').trim() ?? null;
+      return {
+        heading: tc('.view-head h1'),
+        label: tc('.summary-label'),
+        summary: tc('.summary-amount'),
+        meta: tc('.summary-meta'),
+        workDays: document.querySelectorAll('.cal-day.is-work').length,
+        selectedDay: document.querySelector('.cal-day.is-selected')?.dataset.day,
+        detail: document.querySelector('#day-detail')?.innerText.replace(/\u00A0/g, ' ').replace(/\s+/g, ' ').trim(),
+      };
+    });
+    assert.equal(jan.heading, 'Январь 2027');
+    assert.equal(jan.label, 'План на месяц · на руки');
+    assert.equal(jan.summary, '131 283,00 ₽');
+    assert.equal(jan.meta, '15 смен, оклад 150 900 ₽ до НДФЛ');
+    assert.equal(jan.workDays, 15);
+    assert.equal(jan.selectedDay, '1');
+    assert.match(jan.detail, /Предстоит/);
+    assert.match(jan.detail, /За смену на руки/);
+    assert.match(jan.detail, /8 752,20 ₽/);
+    assert.match(jan.detail, /Оклад за смену/);
+    assert.match(jan.detail, /10 060,00 ₽/);
+    assert.match(jan.detail, /НДФЛ 13%/);
+    assert.match(jan.detail, /1 307,80 ₽/);
+    assert.deepEqual(pageLogs, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test('форма на 430×932: дата и время не перекрываются, подвал заполняет экран до низа', async () => {
+  const { context, page, pageLogs } = await openPage({ parts: [2026, 12, 31, 16, 42, 0], width: 430, height: 932 });
+  try {
+    assert.equal(await page.locator('#setup').isVisible(), true);
+    const geom = await page.evaluate(() => {
+      const rect = (selector) => {
+        const el = document.querySelector(selector);
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height };
+      };
+      const cards = document.querySelectorAll('#setup-form .form-card');
+      const card = cards[cards.length - 1];
+      const cardRect = card.getBoundingClientRect();
+      const scroll = document.querySelector('#sheet-scroll');
+      return {
+        innerHeight: window.innerHeight,
+        sheet: rect('#setup .sheet'),
+        layer: rect('#setup'),
+        foot: rect('.sheet-foot'),
+        date: rect('#anchor-date'),
+        time: rect('#anchor-time'),
+        card: { left: cardRect.left, right: cardRect.right },
+        scrollOverflowX: scroll.scrollWidth - scroll.clientWidth,
+      };
+    });
+    assert.ok(geom.layer && Math.abs(geom.layer.top) <= 0.5 && Math.abs(geom.layer.bottom - geom.innerHeight) <= 0.5, JSON.stringify(geom.layer));
+    assert.ok(Math.abs(geom.sheet.bottom - geom.innerHeight) <= 0.5, `подвал листа не доходит до низа: ${JSON.stringify(geom.sheet)}`);
+    assert.ok(Math.abs(geom.foot.bottom - geom.innerHeight) <= 0.5, `футер не у нижнего края: ${JSON.stringify(geom.foot)}`);
+    // Поля «Дата» и «Время» идут друг под другом на всю ширину карточки и не наезжают.
+    assert.ok(geom.time.top >= geom.date.bottom + 2, `поля перекрываются: ${JSON.stringify(geom.date)} / ${JSON.stringify(geom.time)}`);
+    assert.ok(geom.date.width > 300 && geom.time.width > 300, `поля слишком узкие: ${geom.date.width}, ${geom.time.width}`);
+    assert.ok(geom.date.left >= geom.card.left - 0.5 && geom.time.right <= geom.card.right + 0.5, 'поля выходят за карточку');
+    assert.equal(geom.scrollOverflowX, 0);
+    assert.equal(await page.locator('#setup-save').isVisible(), true);
+    assert.deepEqual(pageLogs, []);
+  } finally {
+    await context.close();
+  }
+});
+
 test('оклад и ночные смены на экране 320 px: форма, главный экран и график без переполнения', async () => {
   {
     const { context, page, pageLogs } = await openPage({ parts: [2026, 10, 5, 23, 0, 0], width: 320, height: 568, settings: SALARY_SETTINGS });
@@ -1029,7 +1167,7 @@ test('PWA: манифест, service worker, кэш и работа без се�
       const requests = await cache.keys();
       return { keys, count: requests.length, urls: requests.map((request) => new URL(request.url).pathname) };
     });
-    assert.deepEqual(cached.keys, ['smena-v1.1.0']);
+    assert.deepEqual(cached.keys, ['smena-v1.1.1']);
     assert.equal(cached.count, 15);
     for (const asset of ['/', '/index.html', '/styles.css', '/app.js', '/calc.js', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/apple-touch-icon.png']) {
       assert.ok(cached.urls.includes(asset), `в кэше нет ${asset}`);

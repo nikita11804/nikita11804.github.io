@@ -37,7 +37,7 @@ import {
    ========================================================================== */
 
 const STORAGE_KEY = 'smena.settings.v1';
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.1.1';
 const TICK_MS = 100;
 
 const WORK_MIN = 1;

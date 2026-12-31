@@ -438,6 +438,56 @@ test('оклад делится между сменами месяца, ночн
   closeTo(baseSum, 150_900);
 });
 
+test('первый неполный месяц: одна смена не получает оклад целиком (регрессия 31 декабря)', () => {
+  const settings = {
+    rateMode: 'salary',
+    salary: 150_900,
+    regionalCoefficient: 1,
+    taxEnabled: true,
+    workDays: 2,
+    restDays: 2,
+    nightDays: 0,
+    nightRestDays: 2,
+    shiftDurationMin: 720,
+    shiftStart: '07:00',
+    nightStart: '20:00',
+    anchorDate: '2026-12-31',
+  };
+  // Декабрь 2026: цикл 2/2 от 31 декабря даёт 15 смен в месяце (включая дни до старта графика).
+  assert.equal(countShiftsInMonth(settings, 2026, 11), 15);
+  assert.equal(countShiftsInMonth(settings, 2027, 0), 15);
+  const dec31 = getShiftOnDay(settings, dayNumberFromDateStr('2026-12-31'));
+  closeTo(dec31.basePayGross, 150_900 / 15);
+  closeTo(dec31.pay, (150_900 / 15) * 0.87);
+  closeTo(dec31.pay, 8_752.2);
+
+  // В месяце старта по графику только одна смена, поэтому и план декабря — одна смена, а не весь оклад.
+  const now = local(2026, 12, 31, 16, 41);
+  const dec = getMonthStats(settings, 2026, 11, now);
+  assert.equal(dec.shiftCount, 1);
+  closeTo(dec.grossPlanned, 150_900 / 15);
+  closeTo(dec.planned, 8_752.2);
+  const elapsedMs = now.getTime() - dec31.start.getTime();
+  const expectedNet = (150_900 / 15) * (elapsedMs / (12 * 3600 * 1000)) * 0.87;
+  closeTo(dec.earned, expectedNet);
+  closeTo(getEarnedForShift(dec31, now), expectedNet);
+
+  // Смена 1 января 2027 стоит столько же: в январе тоже 15 смен по циклу.
+  const jan1 = getNextShift(settings, now);
+  assert.equal(localDateStr(jan1.start), '2027-01-01');
+  closeTo(jan1.pay, 8_752.2);
+
+  // В полном месяце сумма окладных частей всех смен всё равно равна окладу.
+  const full = { ...settings, anchorDate: '2026-12-01' };
+  assert.equal(countShiftsInMonth(full, 2026, 11), 16);
+  let sum = 0;
+  for (let day = 1; day <= 31; day += 1) {
+    const shift = getShiftOnDay(full, dayNumberFromDateStr(`2026-12-${String(day).padStart(2, '0')}`));
+    if (shift) sum += shift.basePayGross;
+  }
+  closeTo(sum, 150_900);
+});
+
 test('оклад: начисление внутри смены и за календарный месяц пропорционально времени', () => {
   const shift = getShiftOnDay(nightSalary, dayNumberFromDateStr('2026-10-05')); // ночная 20:00–08:00
   const basePerShift = 150_900 / 16;
@@ -517,19 +567,21 @@ test('ночная смена на стыке месяцев: ставка бе�
   const rNov = (150_900 / 160) * 0.4; // ноябрь 2026: 20 рабочих дней = 160 ч
   closeTo(octShift.nightPayGross, 2 * rOct + 6 * rNov);
 
-  // Октябрь: смены 30 (дневная) и 31 (ночная) — оклад делится на 2.
-  assert.equal(countShiftsInMonth(settings, 2026, 9), 2);
+  // Октябрь: оклад делится на 31 смену по циклу (включая дни до старта графика),
+  // а по графику после 30 октября в месяце остаются смены 30 (дневная) и 31 (ночная).
+  assert.equal(countShiftsInMonth(settings, 2026, 9), 31);
   const nov1_01 = local(2026, 11, 1, 1, 0); // идёт ночная смена 31 октября
   const octStats = getMonthStats(settings, 2026, 9, nov1_01);
   const novStats = getMonthStats(settings, 2026, 10, nov1_01);
-  const basePerShift = 150_900 / 2;
+  const basePerShift = 150_900 / 31;
   // В октябре: дневная смена 30 октября целиком + 4 часа (20:00–24:00) оклада ночной смены 31 октября + 2 ночных часа.
   closeTo(octStats.grossEarned, basePerShift + basePerShift * (4 / 12) + 2 * rOct);
   // В ноябре к 01:00: 1 час оклада ночной смены 31 октября + 1 ночной час.
   closeTo(novStats.grossEarned, basePerShift * (1 / 12) + 1 * rNov);
-  // Планы месяцев: октябрь — 2 смены, ноябрь — 30 смен (15 дневных и 15 ночных).
+  // Планы месяцев: в октябре по графику только 2 смены (30 и 31 октября), в ноябре — 30 смен.
+  // Окладные части этих двух смен — по 1/31 оклада; ночные часы смены 31 октября — 2 ч октября + 6 ч ноября.
   assert.equal(octStats.shiftCount, 2);
-  closeTo(octStats.grossPlanned, 150_900 + 2 * rOct + 6 * rNov);
+  closeTo(octStats.grossPlanned, 2 * basePerShift + 2 * rOct + 6 * rNov);
   assert.equal(novStats.shiftCount, 30);
   // Ночные часы ноября: 114 ч по ставке ноября + 6 ч смены 30 ноября уже по ставке декабря.
   const rDec = (150_900 / 176) * 0.4;
