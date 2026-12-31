@@ -1,5 +1,5 @@
 /**
- * Расчёт смен, начислений и календаря.
+ * Расчёт смен, начислений, налогов и календаря.
  * Чистые функции без DOM: используются и в приложении, и в тестах.
  * Все границы смен строятся в локальном времени устройства.
  */
@@ -7,6 +7,27 @@
 export const MINUTE_MS = 60_000;
 export const HOUR_MS = 3_600_000;
 export const DAY_MS = 86_400_000;
+
+/** НДФЛ и доплата за ночные часы (выведена из расчётных листов: 40% часовой ставки). */
+export const NDFL_RATE = 0.13;
+export const NIGHT_RATE = 0.4;
+export const NIGHT_START_HOUR = 22;
+export const NIGHT_END_HOUR = 6;
+
+/** Районный коэффициент: допустимый диапазон (1 — без коэффициента). */
+export const COEFF_MIN = 1;
+export const COEFF_MAX = 5;
+
+/**
+ * Число рабочих дней по производственному календарю РФ (40-часовая неделя).
+ * Для месяцев из таблицы норма часов = рабочие дни × 8.
+ * Для остальных лет используется приближение: будни месяца × 8.
+ */
+const WORK_DAYS_BY_YEAR = {
+  2025: [17, 20, 21, 22, 18, 19, 23, 21, 22, 23, 19, 22],
+  2026: [15, 19, 21, 22, 19, 21, 23, 21, 22, 22, 20, 22],
+  2027: [15, 19, 22, 22, 19, 21, 22, 22, 22, 21, 20, 22],
+};
 
 export function pad2(value) {
   return String(value).padStart(2, '0');
@@ -109,32 +130,74 @@ export function clamp(value, min, max) {
 }
 
 export function normalizeSettings(settings) {
-  const rate = Number(settings.rate);
-  const workDays = Math.round(Number(settings.workDays));
-  const restDays = Math.round(Number(settings.restDays));
-  const shiftDurationMin = Math.round(Number(settings.shiftDurationMin));
-  const normalized = {
-    rateMode: settings.rateMode === 'hour' ? 'hour' : 'shift',
+  const source = settings && typeof settings === 'object' ? settings : {};
+  const rateMode = ['salary', 'shift', 'hour'].includes(source.rateMode) ? source.rateMode : 'shift';
+  const rate = Number(source.rate);
+  const salary = Number(source.salary);
+  const coeffRaw = Number(source.regionalCoefficient);
+  const workDays = Math.round(Number(source.workDays));
+  const restDays = Math.round(Number(source.restDays));
+  const nightDaysRaw = source.nightDays === undefined ? 0 : Number(source.nightDays);
+  const nightDays = Math.round(nightDaysRaw);
+  const nightRestSource = source.nightRestDays === undefined ? restDays : source.nightRestDays;
+  const nightRestDays = Math.round(Number(nightRestSource));
+  const shiftDurationMin = Math.round(Number(source.shiftDurationMin));
+  const fallbackTax = rateMode === 'salary';
+  return {
+    rateMode,
+    salary: Number.isFinite(salary) ? Math.max(0, salary) : 0,
+    regionalCoefficient: Number.isFinite(coeffRaw) ? clamp(coeffRaw, COEFF_MIN, COEFF_MAX) : 1,
     rate: Number.isFinite(rate) ? Math.max(0, rate) : 0,
+    // Старые настройки «за смену / за час» не знали НДФЛ — сохраняем их суммы как есть.
+    // В окладном режиме НДФЛ 13% вычитается по умолчанию, пока пользователь не отключит.
+    taxEnabled: source.taxEnabled === undefined ? fallbackTax : Boolean(source.taxEnabled),
     workDays: Number.isFinite(workDays) ? clamp(workDays, 1, 31) : 2,
-    restDays: Number.isFinite(restDays) ? clamp(restDays, 0, 31) : 2,
+    restDays: Number.isFinite(restDays) ? clamp(restDays, 0, 30) : 2,
+    nightDays: Number.isFinite(nightDays) ? clamp(nightDays, 0, 31) : 0,
+    nightRestDays: Number.isFinite(nightRestDays) ? clamp(nightRestDays, 0, 30) : 2,
     shiftDurationMin: Number.isFinite(shiftDurationMin) ? clamp(shiftDurationMin, 1, 1440) : 720,
-    shiftStart: parseTimeStr(settings.shiftStart) ? settings.shiftStart : '09:00',
-    anchorDate: partsFromDateStr(settings.anchorDate) ? settings.anchorDate : localDateStr(new Date()),
+    shiftStart: parseTimeStr(source.shiftStart) ? source.shiftStart : '09:00',
+    nightStart: parseTimeStr(source.nightStart) ? source.nightStart : '20:00',
+    anchorDate: partsFromDateStr(source.anchorDate) ? source.anchorDate : localDateStr(new Date()),
   };
-  return normalized;
 }
 
 export function validateSettings(settings) {
   if (!settings) return 'Настройки не заполнены';
-  if (!(Number(settings.rate) > 0)) return 'Укажите ставку больше нуля';
-  if (!(Number(settings.rate) <= 100_000_000)) return 'Слишком большая ставка';
+  const mode = settings.rateMode === undefined ? 'shift' : settings.rateMode;
+  if (!['salary', 'shift', 'hour'].includes(mode)) return 'Выберите тип оплаты';
+
+  if (mode === 'salary') {
+    if (!(Number(settings.salary) > 0)) return 'Укажите оклад больше нуля';
+    if (!(Number(settings.salary) <= 100_000_000)) return 'Слишком большой оклад';
+    const coeff = Number(settings.regionalCoefficient ?? 1);
+    if (!Number.isFinite(coeff) || coeff < COEFF_MIN || coeff > COEFF_MAX) {
+      return 'Районный коэффициент — от 1 до 5 (например, 1,3)';
+    }
+  } else {
+    if (!(Number(settings.rate) > 0)) return 'Укажите ставку больше нуля';
+    if (!(Number(settings.rate) <= 100_000_000)) return 'Слишком большая ставка';
+  }
+
   if (!Number.isInteger(Number(settings.workDays)) || settings.workDays < 1 || settings.workDays > 31) {
-    return 'Число рабочих дней — от 1 до 31';
+    return 'Число дневных смен — от 1 до 31';
   }
   if (!Number.isInteger(Number(settings.restDays)) || settings.restDays < 0 || settings.restDays > 30) {
     return 'Число выходных — от 0 до 30';
   }
+
+  const nightDays = settings.nightDays === undefined ? 0 : Number(settings.nightDays);
+  if (!Number.isInteger(nightDays) || nightDays < 0 || nightDays > 31) {
+    return 'Число ночных смен — от 0 до 31';
+  }
+  const nightRestSource = settings.nightRestDays === undefined ? Number(settings.restDays) : Number(settings.nightRestDays);
+  if (!Number.isInteger(nightRestSource) || nightRestSource < 0 || nightRestSource > 30) {
+    return 'Число выходных после ночных — от 0 до 30';
+  }
+  if (nightDays > 0 && !parseTimeStr(settings.nightStart ?? '20:00')) {
+    return 'Укажите время начала ночной смены';
+  }
+
   if (!Number.isInteger(Number(settings.shiftDurationMin)) || settings.shiftDurationMin < 1 || settings.shiftDurationMin > 1440) {
     return 'Длительность смены — от 1 минуты до 24 часов';
   }
@@ -143,31 +206,216 @@ export function validateSettings(settings) {
   return null;
 }
 
-/** Сколько платят за одну полную смену. */
-export function getShiftPay(settings) {
-  const s = normalizeSettings(settings);
-  return s.rateMode === 'hour' ? s.rate * (s.shiftDurationMin / 60) : s.rate;
+function netFromGross(s, gross) {
+  return s.taxEnabled ? gross * (1 - NDFL_RATE) : gross;
 }
 
-/** Смена, начинающаяся в указанный календарный день, или null (выходной / до старта). */
+/** Сумма на руки из суммы до НДФЛ с учётом настроек. */
+export function applyTax(settings, gross) {
+  const s = normalizeSettings(settings);
+  return netFromGross(s, gross);
+}
+
+/** Месячный оклад с районным коэффициентом (до НДФЛ и ночных). */
+export function getMonthlyBaseGross(settings) {
+  const s = normalizeSettings(settings);
+  if (s.rateMode !== 'salary') return 0;
+  return s.salary * s.regionalCoefficient;
+}
+
+/** Норма часов в месяце (monthIndex — с нуля). */
+export function getMonthNormHours(year, monthIndex) {
+  const row = WORK_DAYS_BY_YEAR[year];
+  if (row) return row[monthIndex] * 8;
+  const total = daysInMonth(year, monthIndex);
+  let workdays = 0;
+  for (let day = 1; day <= total; day += 1) {
+    if (weekdayIndexMondayFirst(year, monthIndex + 1, day) < 5) workdays += 1;
+  }
+  return workdays * 8;
+}
+
+/** Часовая ставка оклада в конкретном месяце: оклад × коэффициент / норма часов. */
+export function getMonthHourlyRate(settings, year, monthIndex) {
+  const s = normalizeSettings(settings);
+  if (s.rateMode !== 'salary') return 0;
+  const norm = getMonthNormHours(year, monthIndex);
+  return norm > 0 ? getMonthlyBaseGross(s) / norm : 0;
+}
+
+/** Сколько стоит один ночной час до НДФЛ: 40% часовой ставки месяца. */
+export function getNightHourlyRate(settings, year, monthIndex) {
+  return getMonthHourlyRate(settings, year, monthIndex) * NIGHT_RATE;
+}
+
+function buildCycle(s) {
+  const cycle = [];
+  for (let i = 0; i < s.workDays; i += 1) cycle.push('day');
+  for (let i = 0; i < s.restDays; i += 1) cycle.push('rest');
+  if (s.nightDays > 0) {
+    for (let i = 0; i < s.nightDays; i += 1) cycle.push('night');
+    for (let i = 0; i < s.nightRestDays; i += 1) cycle.push('rest');
+  }
+  return cycle;
+}
+
+function patternTypeAt(s, anchorDay, dayNumber) {
+  const cycle = buildCycle(s);
+  const offset = dayNumber - anchorDay;
+  const index = ((offset % cycle.length) + cycle.length) % cycle.length;
+  return cycle[index] === 'rest' ? null : cycle[index];
+}
+
+/** Сколько смен по графику начинается в месяце (для распределения оклада по сменам). */
+export function countShiftsInMonth(settings, year, monthIndex) {
+  const s = normalizeSettings(settings);
+  const anchorDay = dayNumberFromDateStr(s.anchorDate);
+  const total = daysInMonth(year, monthIndex);
+  let count = 0;
+  for (let day = 1; day <= total; day += 1) {
+    const dayNumber = dayNumberFromParts(year, monthIndex + 1, day);
+    if (dayNumber < anchorDay) continue;
+    if (patternTypeAt(s, anchorDay, dayNumber)) count += 1;
+  }
+  return count;
+}
+
+/** Тип смены, начинающейся в указанный день: 'day', 'night' или null. */
+export function getShiftTypeOnDay(settings, dayNumber) {
+  const s = normalizeSettings(settings);
+  const anchorDay = dayNumberFromDateStr(s.anchorDate);
+  if (dayNumber < anchorDay) return null;
+  return patternTypeAt(s, anchorDay, dayNumber);
+}
+
+function localAtDay(dayNumber, hours, minutes = 0) {
+  const p = partsFromDayNumber(dayNumber);
+  return new Date(p.year, p.month - 1, p.day, hours, minutes, 0, 0);
+}
+
+function splitNightSegmentByMonth(s, startMs, endMs) {
+  const segments = [];
+  let cursor = startMs;
+  while (cursor < endMs) {
+    const date = new Date(cursor);
+    const monthEnd = new Date(date.getFullYear(), date.getMonth() + 1, 1, 0, 0, 0, 0).getTime();
+    const pieceEnd = Math.min(endMs, monthEnd);
+    const monthlyBase = getMonthlyBaseGross(s);
+    const norm = getMonthNormHours(date.getFullYear(), date.getMonth());
+    const ratePerMs = norm > 0 ? (monthlyBase / norm) * NIGHT_RATE / HOUR_MS : 0;
+    segments.push({ startMs: cursor, endMs: pieceEnd, ratePerMs });
+    cursor = pieceEnd;
+  }
+  return segments;
+}
+
+function nightOverlapWindows(fromMs, toMs) {
+  const windows = [];
+  if (toMs <= fromMs) return windows;
+  const firstDay = localDayNumber(new Date(fromMs)) - 1;
+  const lastDay = localDayNumber(new Date(toMs - 1));
+  for (let day = firstDay; day <= lastDay; day += 1) {
+    const windowStart = localAtDay(day, NIGHT_START_HOUR, 0).getTime();
+    const windowEnd = localAtDay(day + 1, NIGHT_END_HOUR, 0).getTime();
+    const a = Math.max(fromMs, windowStart);
+    const b = Math.min(toMs, windowEnd);
+    if (b > a) windows.push({ a, b });
+  }
+  return windows;
+}
+
+/** Сколько ночных часов (22:00–06:00 по местному времени) попадает в интервал [from, to). */
+export function getNightHoursInInterval(from, to) {
+  const windows = nightOverlapWindows(from.getTime(), to.getTime());
+  return windows.reduce((sum, window) => sum + (window.b - window.a) / HOUR_MS, 0);
+}
+
+/**
+ * Разбивка ночных часов интервала [from, to) на отрезки с ценой часа.
+ * Ночное окно — с 22:00 до 06:00 по местному времени; на стыке месяцев
+ * часовая ставка берётся по тому месяцу, в который попадает ночной час.
+ */
+export function getNightSegmentsForInterval(settings, from, to) {
+  const s = normalizeSettings(settings);
+  if (s.rateMode !== 'salary' || !(getMonthlyBaseGross(s) > 0)) return [];
+  const windows = nightOverlapWindows(from.getTime(), to.getTime());
+  const segments = [];
+  for (const window of windows) {
+    segments.push(...splitNightSegmentByMonth(s, window.a, window.b));
+  }
+  return segments;
+}
+
+/** Доплата за ночные часы за интервал [from, to), до НДФЛ. */
+export function getNightPremiumGross(settings, from, to) {
+  return getNightSegmentsForInterval(settings, from, to).reduce(
+    (sum, segment) => sum + (segment.endMs - segment.startMs) * segment.ratePerMs,
+    0
+  );
+}
+
+function getShiftPayParts(s, start, end, monthShiftCount) {
+  const nightHours = getNightHoursInInterval(start, end);
+  if (s.rateMode === 'salary') {
+    const basePayGross = monthShiftCount > 0 ? getMonthlyBaseGross(s) / monthShiftCount : 0;
+    const nightSegments = getNightSegmentsForInterval(s, start, end);
+    const nightPayGross = nightSegments.reduce(
+      (sum, segment) => sum + (segment.endMs - segment.startMs) * segment.ratePerMs,
+      0
+    );
+    return { basePayGross, nightSegments, nightPayGross, nightHours };
+  }
+  const flatGross = s.rateMode === 'hour' ? s.rate * (s.shiftDurationMin / 60) : s.rate;
+  return { basePayGross: flatGross, nightSegments: [], nightPayGross: 0, nightHours };
+}
+
+/** Сколько на руки платят за одну полную смену (для оклада нужен номер дня). */
+export function getShiftPay(settings, dayNumber = null) {
+  const s = normalizeSettings(settings);
+  if (s.rateMode === 'salary') {
+    if (!Number.isInteger(dayNumber)) return 0;
+    const shift = getShiftOnDay(s, dayNumber);
+    return shift ? shift.pay : 0;
+  }
+  const gross = s.rateMode === 'hour' ? s.rate * (s.shiftDurationMin / 60) : s.rate;
+  return netFromGross(s, gross);
+}
+
+/**
+ * Смена, начинающаяся в указанный календарный день, или null (выходной / до старта).
+ * pay — сумма на руки; grossPay — до НДФЛ; basePayGross — окладная часть; nightPayGross — ночная доплата.
+ */
 export function getShiftOnDay(settings, dayNumber) {
   const s = normalizeSettings(settings);
   const anchorDay = dayNumberFromDateStr(s.anchorDate);
-  const offset = dayNumber - anchorDay;
-  if (offset < 0) return null;
-
-  const cycleLength = s.workDays + s.restDays;
-  if (offset % cycleLength >= s.workDays) return null;
+  const type = getShiftTypeOnDay(s, dayNumber);
+  if (!type) return null;
 
   const dateStr = dateStrFromDayNumber(dayNumber);
-  const start = localDateTime(dateStr, s.shiftStart);
+  const isNight = type === 'night';
+  const start = localDateTime(dateStr, isNight ? s.nightStart : s.shiftStart);
   const end = new Date(start.getTime() + s.shiftDurationMin * MINUTE_MS);
+  const monthShiftCount = s.rateMode === 'salary' ? countShiftsInMonth(s, start.getFullYear(), start.getMonth()) : 0;
+  const parts = getShiftPayParts(s, start, end, monthShiftCount);
+  const grossPay = parts.basePayGross + parts.nightPayGross;
+  const pay = netFromGross(s, grossPay);
+
   return {
     dayNumber,
     dateStr,
+    type,
+    isNight,
     start,
     end,
-    pay: getShiftPay(s),
+    nightHours: parts.nightHours,
+    nightSegments: parts.nightSegments,
+    basePayGross: parts.basePayGross,
+    nightPayGross: parts.nightPayGross,
+    grossPay,
+    pay,
+    netPay: pay,
+    taxRate: s.taxEnabled ? NDFL_RATE : 0,
+    monthShiftCount,
     anchorDay,
   };
 }
@@ -187,13 +435,19 @@ export function getNextShift(settings, now) {
   const s = normalizeSettings(settings);
   const todayNumber = localDayNumber(now);
   const anchorDay = dayNumberFromDateStr(s.anchorDate);
-  const cycleLength = s.workDays + s.restDays;
+  const cycleLength = buildCycle(s).length;
   let day = Math.max(todayNumber, anchorDay);
   const lastDay = day + cycleLength + 1;
+  const nowMs = now.getTime();
 
   while (day <= lastDay) {
-    const shift = getShiftOnDay(s, day);
-    if (shift && shift.start.getTime() > now.getTime()) return shift;
+    const type = getShiftTypeOnDay(s, day);
+    if (type) {
+      const time = parseTimeStr(type === 'night' ? s.nightStart : s.shiftStart);
+      const p = partsFromDayNumber(day);
+      const startMs = new Date(p.year, p.month - 1, p.day, time.hours, time.minutes, 0, 0).getTime();
+      if (startMs > nowMs) return getShiftOnDay(s, day);
+    }
     day += 1;
   }
   return null;
@@ -203,7 +457,7 @@ export function getNextShift(settings, now) {
 export function getNextShiftAfterDay(settings, dayNumber) {
   const s = normalizeSettings(settings);
   const anchorDay = dayNumberFromDateStr(s.anchorDate);
-  const cycleLength = s.workDays + s.restDays;
+  const cycleLength = buildCycle(s).length;
   let day = Math.max(dayNumber + 1, anchorDay);
   const lastDay = day + cycleLength + 1;
 
@@ -224,28 +478,59 @@ export function getShiftProgress(shift, now) {
   return total > 0 ? clamp(getShiftElapsedMs(shift, now) / total, 0, 1) : 0;
 }
 
-/** Сколько уже начислено за конкретную смену к моменту now. */
-export function getEarnedForShift(shift, now) {
-  const total = shift.end.getTime() - shift.start.getTime();
-  if (total <= 0) return 0;
-  return shift.pay * (getShiftElapsedMs(shift, now) / total);
+/**
+ * Сколько уже начислено за конкретную смену к моменту now, до НДФЛ:
+ * окладная часть — пропорционально прошедшему времени, ночные — по ночным часам.
+ */
+export function getEarnedPartsForShift(shift, now) {
+  const startMs = shift.start.getTime();
+  const endMs = shift.end.getTime();
+  const total = endMs - startMs;
+  const zero = { baseGross: 0, nightGross: 0, gross: 0, tax: 0, net: 0 };
+  if (total <= 0) return zero;
+  const nowMs = now.getTime();
+  if (nowMs <= startMs) return zero;
+
+  const limit = Math.min(nowMs, endMs);
+  const elapsed = limit - startMs;
+  const baseGross = shift.basePayGross * (elapsed / total);
+  let nightGross = 0;
+  if (shift.nightSegments && shift.nightSegments.length) {
+    for (const segment of shift.nightSegments) {
+      const a = Math.max(startMs, segment.startMs);
+      const b = Math.min(limit, segment.endMs);
+      if (b > a) nightGross += (b - a) * segment.ratePerMs;
+    }
+  }
+  const gross = baseGross + nightGross;
+  const taxRate = shift.taxRate || 0;
+  const tax = gross * taxRate;
+  return { baseGross, nightGross, gross, tax, net: gross - tax };
 }
 
-/**
- * Начислено за интервал [from, to), но не позже now.
- * Нужно для сумм «сегодня» и «за месяц»: смена на стыке дней/месяцев делится по времени.
- */
-export function getEarnedInRange(settings, from, to, now) {
+/** Сколько уже начислено за конкретную смену к моменту now, до НДФЛ. */
+export function getEarnedGrossForShift(shift, now) {
+  return getEarnedPartsForShift(shift, now).gross;
+}
+
+/** Сколько уже начислено за конкретную смену к моменту now, на руки. */
+export function getEarnedForShift(shift, now) {
+  return getEarnedPartsForShift(shift, now).net;
+}
+
+/** Начислено до НДФЛ за интервал [from, to), но не позже now. */
+export function getEarnedGrossInRange(settings, from, to, now) {
+  const s = normalizeSettings(settings);
   const endLimit = Math.min(to.getTime(), now.getTime());
   const startLimit = from.getTime();
   if (endLimit <= startLimit) return 0;
 
   const firstDay = localDayNumber(from) - 1;
-  const lastDay = localDayNumber(new Date(to.getTime() - 1));
+  const lastDay = localDayNumber(new Date(endLimit - 1));
   let total = 0;
 
   for (let day = firstDay; day <= lastDay; day += 1) {
-    const shift = getShiftOnDay(settings, day);
+    const shift = getShiftOnDay(s, day);
     if (!shift) continue;
     const shiftStart = shift.start.getTime();
     const shiftEnd = shift.end.getTime();
@@ -254,12 +539,25 @@ export function getEarnedInRange(settings, from, to, now) {
 
     const overlapStart = Math.max(shiftStart, startLimit);
     const overlapEnd = Math.min(shiftEnd, endLimit);
-    if (overlapEnd > overlapStart) {
-      total += shift.pay * ((overlapEnd - overlapStart) / duration);
+    if (overlapEnd <= overlapStart) continue;
+
+    total += shift.basePayGross * ((overlapEnd - overlapStart) / duration);
+    if (shift.nightSegments && shift.nightSegments.length) {
+      for (const segment of shift.nightSegments) {
+        const a = Math.max(overlapStart, segment.startMs);
+        const b = Math.min(overlapEnd, segment.endMs);
+        if (b > a) total += (b - a) * segment.ratePerMs;
+      }
     }
   }
 
   return total;
+}
+
+/** Начислено на руки за интервал [from, to), но не позже now. */
+export function getEarnedInRange(settings, from, to, now) {
+  const s = normalizeSettings(settings);
+  return netFromGross(s, getEarnedGrossInRange(s, from, to, now));
 }
 
 export function getEarnedToday(settings, now) {
@@ -277,9 +575,9 @@ export function getMonthRange(year, monthIndex) {
 
 /**
  * Итоги месяца.
- * earned — уже начислено за календарный месяц (с учётом текущего момента).
- * planned — сколько всего выплатят за смены, начинающиеся в этом месяце.
- * shiftCount — число смен, начинающихся в этом месяце.
+ * earned — уже начислено на руки за календарный месяц (с учётом текущего момента).
+ * planned — сколько всего выплатят на руки за смены, начинающиеся в этом месяце.
+ * grossEarned / grossPlanned / taxEarned / taxPlanned — разбивка до и после НДФЛ.
  */
 export function getMonthStats(settings, year, monthIndex, now) {
   const s = normalizeSettings(settings);
@@ -287,20 +585,37 @@ export function getMonthStats(settings, year, monthIndex, now) {
   const firstDay = dayNumberFromParts(year, monthIndex + 1, 1);
   const totalDays = daysInMonth(year, monthIndex);
   let planned = 0;
+  let plannedGross = 0;
   let shiftCount = 0;
+  let nightShiftCount = 0;
+  let nightHours = 0;
 
   for (let day = 0; day < totalDays; day += 1) {
     const shift = getShiftOnDay(s, firstDay + day);
     if (shift) {
       planned += shift.pay;
+      plannedGross += shift.grossPay;
       shiftCount += 1;
+      if (shift.nightHours > 0) {
+        nightShiftCount += 1;
+        nightHours += shift.nightHours;
+      }
     }
   }
 
+  const grossEarned = getEarnedGrossInRange(s, start, end, now);
+  const earned = netFromGross(s, grossEarned);
+
   return {
-    earned: getEarnedInRange(s, start, end, now),
+    earned,
+    grossEarned,
+    taxEarned: grossEarned - earned,
     planned,
+    grossPlanned: plannedGross,
+    taxPlanned: plannedGross - planned,
     shiftCount,
+    nightShiftCount,
+    nightHours,
     workDays: totalDays,
     monthStart: start,
     monthEnd: end,

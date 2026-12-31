@@ -6,6 +6,8 @@ import {
   getNextShift,
   getNextShiftAfterDay,
   getEarnedForShift,
+  getEarnedGrossForShift,
+  getEarnedPartsForShift,
   getEarnedInRange,
   getEarnedToday,
   getMonthStats,
@@ -14,6 +16,15 @@ import {
   getShiftProgress,
   getShiftStatus,
   getScheduleDays,
+  getShiftTypeOnDay,
+  countShiftsInMonth,
+  getMonthNormHours,
+  getMonthHourlyRate,
+  getNightHourlyRate,
+  getNightPremiumGross,
+  getNightHoursInInterval,
+  getMonthlyBaseGross,
+  applyTax,
   dayNumberFromDateStr,
   dateStrFromDayNumber,
   localDateStr,
@@ -21,6 +32,8 @@ import {
   normalizeSettings,
   parseTimeStr,
   localDateTime,
+  NDFL_RATE,
+  NIGHT_RATE,
 } from '../calc.js';
 
 const closeTo = (actual, expected, epsilon = 1e-6) => {
@@ -37,6 +50,28 @@ const baseShift = {
   anchorDate: '2026-12-31',
 };
 
+const baseSalary = {
+  rateMode: 'salary',
+  salary: 150_900,
+  regionalCoefficient: 1,
+  taxEnabled: true,
+  workDays: 2,
+  restDays: 2,
+  shiftDurationMin: 720,
+  shiftStart: '08:00',
+  nightDays: 0,
+  nightStart: '20:00',
+  nightRestDays: 2,
+  anchorDate: '2026-10-01',
+};
+
+const nightSalary = {
+  ...baseSalary,
+  nightDays: 2,
+  nightRestDays: 2,
+  anchorDate: '2026-10-01',
+};
+
 const local = (y, m, d, h = 0, min = 0, s = 0) => new Date(y, m - 1, d, h, min, s, 0);
 
 test('оплата смены: за смену и за час', () => {
@@ -44,6 +79,22 @@ test('оплата смены: за смену и за час', () => {
   assert.equal(getShiftPay({ ...baseShift, rateMode: 'hour', rate: 500, shiftDurationMin: 720 }), 6000);
   assert.equal(getShiftPay({ ...baseShift, rateMode: 'hour', rate: 500, shiftDurationMin: 750 }), 6250);
   closeTo(getShiftPay({ ...baseShift, rateMode: 'hour', rate: 333.33, shiftDurationMin: 485 }), 333.33 * 485 / 60);
+});
+
+test('НДФЛ 13%: включается флагом, старые настройки не меняются', () => {
+  const shiftTax = { ...baseShift, taxEnabled: true };
+  closeTo(getShiftPay(shiftTax), 6000 * (1 - NDFL_RATE));
+  closeTo(getShiftPay(shiftTax), 5220);
+  const hourTax = { ...shiftTax, rateMode: 'hour', rate: 500 };
+  closeTo(getShiftPay(hourTax), 5220);
+  // Без флага старые настройки «за смену/за час» считаются как раньше — без вычета.
+  assert.equal(normalizeSettings(baseShift).taxEnabled, false);
+  assert.equal(getShiftPay(baseShift), 6000);
+  // Окладный режим по умолчанию вычитает НДФЛ.
+  assert.equal(normalizeSettings(baseSalary).taxEnabled, true);
+  assert.equal(normalizeSettings({ ...baseSalary, taxEnabled: false }).taxEnabled, false);
+  closeTo(applyTax(shiftTax, 6000), 5220);
+  closeTo(applyTax({ ...shiftTax, taxEnabled: false }, 6000), 6000);
 });
 
 test('цикл 2/2: два рабочих дня, два выходных', () => {
@@ -57,6 +108,44 @@ test('цикл 2/2: два рабочих дня, два выходных', () =
   assert.ok(getShiftOnDay(baseShift, anchor + 5));
   assert.equal(getShiftOnDay(baseShift, anchor + 6), null);
   assert.equal(dateStrFromDayNumber(anchor), '2026-12-31');
+});
+
+test('цикл 2/2/2/2: 2 дневные, 2 выходных, 2 ночные, 2 выходных', () => {
+  const anchor = dayNumberFromDateStr('2026-12-31');
+  const pattern = { ...nightSalary, anchorDate: '2026-12-31' };
+  const types = Array.from({ length: 8 }, (_, offset) => getShiftTypeOnDay(pattern, anchor + offset));
+  assert.deepEqual(types, ['day', 'day', null, null, 'night', 'night', null, null]);
+
+  const dayShift = getShiftOnDay(pattern, anchor);
+  assert.equal(dayShift.isNight, false);
+  assert.equal(dayShift.start.getHours(), 8);
+  assert.equal(dayShift.nightHours, 0);
+  assert.equal(dayShift.nightPayGross, 0);
+
+  const nightShift = getShiftOnDay(pattern, anchor + 4);
+  assert.equal(nightShift.isNight, true);
+  assert.equal(localDateStr(nightShift.start), '2027-01-04');
+  assert.equal(nightShift.start.getHours(), 20);
+  assert.equal(nightShift.end.getHours(), 8);
+  assert.equal(localDateStr(nightShift.end), '2027-01-05');
+  closeTo(nightShift.nightHours, 8);
+
+  // Ночная доплата: 40% часовой ставки января 2027 (15 рабочих дней = 120 ч).
+  const hourlyJan = 150_900 / 120;
+  closeTo(nightShift.nightPayGross, 8 * hourlyJan * NIGHT_RATE);
+  closeTo(nightShift.nightPayGross, 8 * getNightHourlyRate(pattern, 2027, 0));
+  // В январе 2027 стартуют 15 смен, оклад делится между ними поровну.
+  closeTo(nightShift.basePayGross, 150_900 / 15);
+  closeTo(nightShift.grossPay, 150_900 / 15 + 8 * hourlyJan * NIGHT_RATE);
+  closeTo(nightShift.pay, nightShift.grossPay * (1 - NDFL_RATE));
+  assert.equal(nightShift.monthShiftCount, 15);
+
+  // 2/2 без ночных смен остаётся прежним циклом.
+  const plainPattern = { ...baseSalary, anchorDate: '2026-12-31' };
+  assert.deepEqual(
+    Array.from({ length: 6 }, (_, offset) => getShiftTypeOnDay(plainPattern, anchor + offset)),
+    ['day', 'day', null, null, 'day', 'day']
+  );
 });
 
 test('цикл 5/2: будни с понедельника по пятницу', () => {
@@ -148,6 +237,27 @@ test('следующая смена: до старта, во время смен
   assert.equal(localDateStr(getNextShift(baseShift, restDay).start), '2027-01-04');
 });
 
+test('следующая смена в цикле с ночными: дневные и ночные в правильном порядке', () => {
+  const beforeStart = local(2026, 9, 30, 12, 0);
+  assert.equal(localDateStr(getNextShift(nightSalary, beforeStart).start), '2026-10-01');
+  assert.equal(getNextShift(nightSalary, beforeStart).type, 'day');
+
+  // 2 октября 2026, 21:00: дневные смены 1–2 октября уже прошли, следующая — ночная 5 октября в 20:00.
+  const evening = local(2026, 10, 2, 21, 0);
+  const next = getNextShift(nightSalary, evening);
+  assert.equal(localDateStr(next.start), '2026-10-05');
+  assert.equal(next.start.getHours(), 20);
+  assert.equal(next.type, 'night');
+
+  // 5 октября 2026, 02:00: идёт дневная смена 4 октября? Нет: 4 октября — выходной, активной смены нет.
+  assert.equal(getActiveShift(nightSalary, local(2026, 10, 5, 2, 0)), null);
+  // 5 октября 2026, 23:00: идёт ночная смена.
+  const active = getActiveShift(nightSalary, local(2026, 10, 5, 23, 0));
+  assert.ok(active);
+  assert.equal(active.type, 'night');
+  assert.equal(active.isNight, true);
+});
+
 test('подсказка после выходного дня', () => {
   const restDay = dayNumberFromDateStr('2027-01-03');
   const next = getNextShiftAfterDay(baseShift, restDay);
@@ -236,18 +346,243 @@ test('расписание на 7 дней возвращает смены и в
   assert.equal(days[6].dateStr, '2027-01-06');
 });
 
-test('валидация и нормализация настроек', () => {
+/* ---------------------------- Оклад, коэффициент, ночные ---------------------------- */
+
+test('норма часов по производственному календарю', () => {
+  assert.equal(getMonthNormHours(2026, 9), 176); // октябрь 2026: 22 рабочих дня
+  assert.equal(getMonthNormHours(2026, 6), 184); // июль 2026: 23 рабочих дня
+  assert.equal(getMonthNormHours(2026, 0), 120); // январь 2026: 15 рабочих дней
+  assert.equal(getMonthNormHours(2026, 1), 152); // февраль 2026: 19 рабочих дней
+  assert.equal(getMonthNormHours(2027, 0), 120); // январь 2027: 15 рабочих дней
+  assert.equal(getMonthNormHours(2030, 0), 184); // вне таблицы: будни января 2030 (23) × 8
+});
+
+test('расчётные листы: ночная доплата 40% часовой ставки', () => {
+  // Октябрь 2026: 60 ночных часов → 20 577 ₽; норма 176 ч.
+  closeTo(getMonthHourlyRate(baseSalary, 2026, 9), 150_900 / 176);
+  closeTo(getNightHourlyRate(baseSalary, 2026, 9), (150_900 / 176) * 0.4);
+  closeTo(getNightHourlyRate(baseSalary, 2026, 9) * 60, 20_577.272_727, 0.001);
+  assert.equal(Math.round(getNightHourlyRate(baseSalary, 2026, 9) * 60), 20_577);
+
+  // Июль 2026: 66 ночных часов → 21 651 ₽; норма 184 ч.
+  closeTo(getMonthHourlyRate(baseSalary, 2026, 6), 150_900 / 184);
+  closeTo(getNightHourlyRate(baseSalary, 2026, 6) * 66, 21_650.869_565, 0.001);
+  assert.equal(Math.round(getNightHourlyRate(baseSalary, 2026, 6) * 66), 21_651);
+
+  // НДФЛ 13% от начисленного — как в расчётных листах (165 968 ₽ и 166 341 ₽).
+  closeTo(applyTax(baseSalary, 190_768), 190_768 * 0.87);
+  assert.equal(Math.round(applyTax(baseSalary, 190_768)), 165_968);
+  closeTo(applyTax(baseSalary, 191_197), 191_197 * 0.87);
+  assert.equal(Math.round(applyTax(baseSalary, 191_197)), 166_341);
+});
+
+test('районный коэффициент умножает оклад и ночную доплату', () => {
+  const settings = { ...baseSalary, regionalCoefficient: 1.3, nightDays: 2 };
+  closeTo(getMonthlyBaseGross(settings), 150_900 * 1.3);
+  closeTo(getMonthHourlyRate(settings, 2026, 9), (150_900 * 1.3) / 176);
+  closeTo(getNightHourlyRate(settings, 2026, 9), ((150_900 * 1.3) / 176) * 0.4);
+  const night = getShiftOnDay(settings, dayNumberFromDateStr('2026-10-05'));
+  assert.equal(night.isNight, true);
+  closeTo(night.nightHours, 8);
+  closeTo(night.nightPayGross, 8 * ((150_900 * 1.3) / 176) * 0.4);
+  // В режимах «за смену/за час» оклад и ночные не участвуют.
+  assert.equal(getMonthlyBaseGross(baseShift), 0);
+  assert.equal(getNightHourlyRate(baseShift, 2026, 9), 0);
+  assert.equal(getNightPremiumGross(baseShift, local(2026, 10, 5, 20, 0), local(2026, 10, 6, 8, 0)), 0);
+  closeTo(getNightPremiumGross({ ...baseSalary, nightDays: 2 }, local(2026, 10, 5, 20, 0), local(2026, 10, 6, 8, 0)), 8 * (150_900 / 176) * 0.4);
+});
+
+test('оклад делится между сменами месяца, ночные — по фактическим ночным часам', () => {
+  const oct = getMonthStats(nightSalary, 2026, 9, local(2026, 11, 1, 0, 0));
+  // Октябрь 2026: 8-дневный цикл с 1 октября даёт 14 смен: 8 дневных и 6 ночных? Проверяем по факту.
+  assert.equal(countShiftsInMonth(nightSalary, 2026, 9), 16);
+  assert.equal(oct.shiftCount, 16);
+  let nightShifts = 0;
+  let nightHours = 0;
+  for (let day = 1; day <= 31; day += 1) {
+    const shift = getShiftOnDay(nightSalary, dayNumberFromDateStr(`2026-10-${String(day).padStart(2, '0')}`));
+    if (shift?.isNight) {
+      nightShifts += 1;
+      nightHours += shift.nightHours;
+    }
+  }
+  // Смены 5,6,13,14,21,22,29,30 октября — 8 ночных смен по 8 часов.
+  assert.equal(nightShifts, 8);
+  assert.equal(nightHours, 64);
+  assert.equal(oct.nightShiftCount, nightShifts);
+  closeTo(oct.nightHours, nightHours);
+
+  const basePerShift = 150_900 / 16;
+  const nightPerHour = (150_900 / 176) * 0.4;
+  closeTo(oct.grossPlanned, 150_900 + nightHours * nightPerHour);
+  closeTo(oct.planned, (150_900 + nightHours * nightPerHour) * 0.87);
+  // К 1 ноября все смены октября завершены: earned = planned (в октябре ночные часы все).
+  closeTo(oct.grossEarned, oct.grossPlanned);
+  closeTo(oct.earned, oct.planned);
+  closeTo(oct.taxEarned, oct.grossEarned - oct.earned);
+
+  const dayShift = getShiftOnDay(nightSalary, dayNumberFromDateStr('2026-10-01'));
+  closeTo(dayShift.basePayGross, basePerShift);
+  closeTo(dayShift.grossPay, basePerShift);
+  const nightShift = getShiftOnDay(nightSalary, dayNumberFromDateStr('2026-10-05'));
+  closeTo(nightShift.basePayGross, basePerShift);
+  closeTo(nightShift.nightPayGross, 8 * nightPerHour);
+  closeTo(nightShift.pay, (basePerShift + 8 * nightPerHour) * 0.87);
+
+  // Сумма окладных частей всех смен месяца равна окладу.
+  let baseSum = 0;
+  for (let day = 1; day <= 31; day += 1) {
+    const shift = getShiftOnDay(nightSalary, dayNumberFromDateStr(`2026-10-${String(day).padStart(2, '0')}`));
+    if (shift) baseSum += shift.basePayGross;
+  }
+  closeTo(baseSum, 150_900);
+});
+
+test('оклад: начисление внутри смены и за календарный месяц пропорционально времени', () => {
+  const shift = getShiftOnDay(nightSalary, dayNumberFromDateStr('2026-10-05')); // ночная 20:00–08:00
+  const basePerShift = 150_900 / 16;
+  const nightPerHour = (150_900 / 176) * 0.4;
+
+  // 21:00 — прошёл 1 час: только окладная часть (ночное окно ещё не началось).
+  const at21 = local(2026, 10, 5, 21, 0);
+  closeTo(getEarnedGrossForShift(shift, at21), basePerShift * (1 / 12));
+  closeTo(getEarnedForShift(shift, at21), basePerShift * (1 / 12) * 0.87);
+
+  // 23:00 — прошло 3 часа: оклад 3/12 + 1 ночной час.
+  const at23 = local(2026, 10, 5, 23, 0);
+  closeTo(getEarnedGrossForShift(shift, at23), basePerShift * (3 / 12) + nightPerHour);
+
+  // 06:00 — прошло 10 часов, все 8 ночных часов отработаны.
+  const at06 = local(2026, 10, 6, 6, 0);
+  closeTo(getEarnedGrossForShift(shift, at06), basePerShift * (10 / 12) + 8 * nightPerHour);
+
+  // За календарные сутки 6 октября (00:00–06:00): 6 часов оклада + 6 ночных часов.
+  closeTo(getEarnedToday(nightSalary, at06), (basePerShift * (6 / 12) + 6 * nightPerHour) * 0.87);
+});
+
+test('разбивка начисления по частям смены: оклад и ночные', () => {
+  const shift = getShiftOnDay(nightSalary, dayNumberFromDateStr('2026-10-05'));
+  const basePerShift = 150_900 / 16;
+  const nightPerHour = (150_900 / 176) * 0.4;
+
+  const zero = getEarnedPartsForShift(shift, local(2026, 10, 5, 19, 0));
+  assert.equal(zero.gross, 0);
+  assert.equal(zero.net, 0);
+
+  const at23 = local(2026, 10, 5, 23, 0);
+  const parts = getEarnedPartsForShift(shift, at23);
+  closeTo(parts.baseGross, basePerShift * (3 / 12));
+  closeTo(parts.nightGross, nightPerHour);
+  closeTo(parts.gross, basePerShift * (3 / 12) + nightPerHour);
+  closeTo(parts.tax, parts.gross * NDFL_RATE);
+  closeTo(parts.net, parts.gross * 0.87);
+  closeTo(getEarnedGrossForShift(shift, at23), parts.gross);
+  closeTo(getEarnedForShift(shift, at23), parts.net);
+
+  // Без НДФЛ налог равен нулю, на руки — вся сумма.
+  const noTaxShift = getShiftOnDay({ ...nightSalary, taxEnabled: false }, dayNumberFromDateStr('2026-10-05'));
+  const noTaxParts = getEarnedPartsForShift(noTaxShift, at23);
+  assert.equal(noTaxParts.tax, 0);
+  closeTo(noTaxParts.net, noTaxParts.gross);
+
+  // Ночные часы считаются и в режимах без оклада.
+  assert.equal(getNightHoursInInterval(local(2026, 10, 5, 20, 0), local(2026, 10, 6, 8, 0)), 8);
+  assert.equal(getNightHoursInInterval(local(2026, 10, 1, 8, 0), local(2026, 10, 1, 20, 0)), 0);
+  assert.equal(getNightHoursInInterval(local(2026, 10, 5, 21, 0), local(2026, 10, 5, 23, 30)), 1.5);
+  const shiftModeNight = getShiftOnDay({ ...baseShift, anchorDate: '2026-10-05', shiftStart: '20:00' }, dayNumberFromDateStr('2026-10-05'));
+  assert.equal(shiftModeNight.isNight, false);
+  assert.equal(shiftModeNight.nightHours, 8);
+  assert.equal(shiftModeNight.nightPayGross, 0);
+});
+
+test('ночная смена на стыке месяцев: ставка берется по месяцу каждого ночного часа', () => {
+  // Цикл: 1 дневная, 1 ночная, без выходных; старт 30 октября 2026.
+  const settings = {
+    ...baseSalary,
+    workDays: 1,
+    restDays: 0,
+    nightDays: 1,
+    nightRestDays: 0,
+    anchorDate: '2026-10-30',
+  };
+  assert.equal(getShiftTypeOnDay(settings, dayNumberFromDateStr('2026-10-30')), 'day');
+  assert.equal(getShiftTypeOnDay(settings, dayNumberFromDateStr('2026-10-31')), 'night');
+  assert.equal(getShiftTypeOnDay(settings, dayNumberFromDateStr('2026-11-01')), 'day');
+
+  const octShift = getShiftOnDay(settings, dayNumberFromDateStr('2026-10-31'));
+  assert.ok(octShift);
+  assert.equal(octShift.isNight, true);
+  closeTo(octShift.nightHours, 8); // 22:00–24:00 31 октября + 00:00–06:00 1 ноября
+  const rOct = (150_900 / 176) * 0.4;
+  const rNov = (150_900 / 160) * 0.4; // ноябрь 2026: 20 рабочих дней = 160 ч
+  closeTo(octShift.nightPayGross, 2 * rOct + 6 * rNov);
+
+  // Октябрь: смены 30 (дневная) и 31 (ночная) — оклад делится на 2.
+  assert.equal(countShiftsInMonth(settings, 2026, 9), 2);
+  const nov1_01 = local(2026, 11, 1, 1, 0); // идёт ночная смена 31 октября
+  const octStats = getMonthStats(settings, 2026, 9, nov1_01);
+  const novStats = getMonthStats(settings, 2026, 10, nov1_01);
+  const basePerShift = 150_900 / 2;
+  // В октябре: дневная смена 30 октября целиком + 4 часа (20:00–24:00) оклада ночной смены 31 октября + 2 ночных часа.
+  closeTo(octStats.grossEarned, basePerShift + basePerShift * (4 / 12) + 2 * rOct);
+  // В ноябре к 01:00: 1 час оклада ночной смены 31 октября + 1 ночной час.
+  closeTo(novStats.grossEarned, basePerShift * (1 / 12) + 1 * rNov);
+  // Планы месяцев: октябрь — 2 смены, ноябрь — 30 смен (15 дневных и 15 ночных).
+  assert.equal(octStats.shiftCount, 2);
+  closeTo(octStats.grossPlanned, 150_900 + 2 * rOct + 6 * rNov);
+  assert.equal(novStats.shiftCount, 30);
+  // Ночные часы ноября: 114 ч по ставке ноября + 6 ч смены 30 ноября уже по ставке декабря.
+  const rDec = (150_900 / 176) * 0.4;
+  closeTo(novStats.grossPlanned, 150_900 + 114 * rNov + 6 * rDec);
+});
+
+test('валидация и нормализация настроек: старые и новые поля', () => {
   assert.equal(validateSettings(baseShift), null);
+  assert.equal(validateSettings(nightSalary), null);
   assert.ok(validateSettings({ ...baseShift, rate: 0 }));
   assert.ok(validateSettings({ ...baseShift, rate: -10 }));
   assert.ok(validateSettings({ ...baseShift, anchorDate: '2027-02-30' }));
   assert.ok(validateSettings({ ...baseShift, shiftStart: '25:00' }));
   assert.ok(validateSettings({ ...baseShift, shiftDurationMin: 0 }));
   assert.ok(validateSettings({ ...baseShift, workDays: 0 }));
+  // Окладный режим.
+  assert.ok(validateSettings({ ...baseSalary, salary: 0 }));
+  assert.ok(validateSettings({ ...baseSalary, salary: -1 }));
+  assert.ok(validateSettings({ ...baseSalary, regionalCoefficient: 0.9 }));
+  assert.ok(validateSettings({ ...baseSalary, regionalCoefficient: 5.1 }));
+  assert.ok(validateSettings({ ...baseSalary, regionalCoefficient: 'abc' }));
+  assert.equal(validateSettings({ ...baseSalary, regionalCoefficient: 1.3 }), null);
+  assert.equal(validateSettings({ ...baseSalary, regionalCoefficient: 1.15 }), null);
+  // Ночные смены.
+  assert.ok(validateSettings({ ...nightSalary, nightDays: -1 }));
+  assert.ok(validateSettings({ ...nightSalary, nightDays: 32 }));
+  assert.ok(validateSettings({ ...nightSalary, nightRestDays: 31 }));
+  assert.ok(validateSettings({ ...nightSalary, nightStart: '25:00' }));
+  assert.equal(validateSettings({ ...nightSalary, nightDays: 0 }), null);
+
   const normalized = normalizeSettings({ ...baseShift, shiftStart: 'bad', restDays: 99, rate: 'abc' });
   assert.equal(normalized.shiftStart, '09:00');
-  assert.equal(normalized.restDays, 31);
+  assert.equal(normalized.restDays, 30);
   assert.equal(normalized.rate, 0);
+  // Старые настройки без новых полей получают безопасные значения по умолчанию.
+  assert.equal(normalized.rateMode, 'shift');
+  assert.equal(normalized.nightDays, 0);
+  assert.equal(normalized.nightRestDays, 30);
+  assert.equal(normalized.salary, 0);
+  assert.equal(normalized.regionalCoefficient, 1);
+  assert.equal(normalized.taxEnabled, false);
+  // Некорректные новые поля.
+  const badSalary = normalizeSettings({ ...baseSalary, regionalCoefficient: 'abc', salary: 'abc', nightDays: 99, nightRestDays: -5, nightStart: '99:99' });
+  assert.equal(badSalary.regionalCoefficient, 1);
+  assert.equal(badSalary.salary, 0);
+  assert.equal(badSalary.nightDays, 31);
+  assert.equal(badSalary.nightRestDays, 0);
+  assert.equal(badSalary.nightStart, '20:00');
+  // Строковые числа из формы.
+  const fromForm = normalizeSettings({ ...nightSalary, salary: '150900', regionalCoefficient: '1.3', taxEnabled: true });
+  assert.equal(fromForm.salary, 150_900);
+  assert.equal(fromForm.regionalCoefficient, 1.3);
+  assert.equal(fromForm.taxEnabled, true);
 });
 
 test('вспомогательные функции дат и времени', () => {

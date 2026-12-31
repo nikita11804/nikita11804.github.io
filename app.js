@@ -2,14 +2,19 @@ import {
   getShiftOnDay,
   getShiftPay,
   getEarnedForShift,
+  getEarnedPartsForShift,
   getEarnedToday,
   getMonthStats,
+  getMonthlyBaseGross,
+  getMonthNormHours,
+  getNightHoursInInterval,
   getNowState,
   getShiftStatus,
   getShiftProgress,
   getNextShiftAfterDay,
   getScheduleDays,
   localDayNumber,
+  localDateTime,
   dayNumberFromParts,
   dayNumberFromDateStr,
   partsFromDateStr,
@@ -21,6 +26,10 @@ import {
   validateSettings,
   normalizeSettings,
   clamp,
+  NDFL_RATE,
+  NIGHT_RATE,
+  COEFF_MIN,
+  COEFF_MAX,
 } from './calc.js';
 
 /* ==========================================================================
@@ -28,20 +37,32 @@ import {
    ========================================================================== */
 
 const STORAGE_KEY = 'smena.settings.v1';
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.1.0';
 const TICK_MS = 100;
 
 const WORK_MIN = 1;
 const WORK_MAX = 31;
 const REST_MIN = 0;
 const REST_MAX = 30;
+const NIGHT_DAYS_MIN = 0;
+const NIGHT_DAYS_MAX = 31;
+const NIGHT_REST_MIN = 0;
+const NIGHT_REST_MAX = 30;
 const MAX_DURATION = 1440;
 
+const STEP_FIELDS = {
+  workDays: { min: WORK_MIN, max: WORK_MAX },
+  restDays: { min: REST_MIN, max: REST_MAX },
+  nightDays: { min: NIGHT_DAYS_MIN, max: NIGHT_DAYS_MAX },
+  nightRestDays: { min: NIGHT_REST_MIN, max: NIGHT_REST_MAX },
+};
+
 const PRESETS = {
-  '2/2': { workDays: 2, restDays: 2, duration: 720 },
-  '5/2': { workDays: 5, restDays: 2, duration: 480 },
-  '3/3': { workDays: 3, restDays: 3, duration: 720 },
-  '1/3': { workDays: 1, restDays: 3, duration: 1440 },
+  '2/2': { workDays: 2, restDays: 2, nightDays: 0, nightRestDays: 2, duration: 720 },
+  '5/2': { workDays: 5, restDays: 2, nightDays: 0, nightRestDays: 2, duration: 480 },
+  '3/3': { workDays: 3, restDays: 3, nightDays: 0, nightRestDays: 3, duration: 720 },
+  '1/3': { workDays: 1, restDays: 3, nightDays: 0, nightRestDays: 3, duration: 1440 },
+  '2/2/2/2': { workDays: 2, restDays: 2, nightDays: 2, nightRestDays: 2, duration: 720 },
 };
 const DURATION_CHIPS = [
   { minutes: 480, label: '8 ч' },
@@ -136,6 +157,29 @@ function formatRateInput(value) {
   return String(Math.round(value * 100) / 100).replace('.', ',');
 }
 
+function formatCoefficient(value) {
+  const safe = Number.isFinite(value) ? value : 1;
+  const rounded = Math.round(safe * 100) / 100;
+  const text = String(rounded);
+  const [intPart, frac] = text.split('.');
+  return frac ? `${intPart},${frac.padEnd(2, '0').replace(/0+$/, '') || '0'}` : intPart;
+}
+
+function formatCoefficientInput(value) {
+  const safe = Number.isFinite(value) ? value : 1;
+  return String(Math.round(safe * 100) / 100).replace('.', ',');
+}
+
+function netFromGross(gross, taxEnabled) {
+  return taxEnabled ? gross * (1 - NDFL_RATE) : gross;
+}
+
+function formatHours(hours) {
+  if (!Number.isFinite(hours) || hours <= 0) return '0 ч';
+  const rounded = Math.round(hours * 100) / 100;
+  return `${String(rounded).replace('.', ',')} ч`;
+}
+
 function formatTime(date) {
   return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
 }
@@ -209,7 +253,14 @@ function getWeekdayIndex(dateStr) {
   return p ? weekdayIndexMondayFirst(p.year, p.month, p.day) : 0;
 }
 
+function cycleLength(source) {
+  return source.workDays + source.restDays + (source.nightDays > 0 ? source.nightDays + source.nightRestDays : 0);
+}
+
 function cycleTitle(source) {
+  if (source.nightDays > 0) {
+    return `${source.workDays}/${source.restDays} + ${source.nightDays}/${source.nightRestDays} ночь`;
+  }
   if (source.restDays <= 0) return 'каждый день';
   return `${source.workDays} через ${source.restDays}`;
 }
@@ -217,30 +268,83 @@ function cycleTitle(source) {
 function cycleSummary(source) {
   const work = source.workDays;
   const rest = source.restDays;
-  if (rest <= 0) {
-    if (work === 1) return 'Смена каждый день, без выходных';
-    return `${work} ${plural(work, ['смена', 'смены', 'смен'])} подряд, без выходных`;
+
+  if (source.nightDays <= 0) {
+    const workText = `${work} ${plural(work, ['смена', 'смены', 'смен'])} подряд`;
+    const restText = `${rest} ${plural(rest, ['выходной', 'выходных', 'выходных'])}`;
+    if (rest <= 0) {
+      if (work === 1) return 'Смена каждый день, без выходных';
+      return `${workText}, без выходных`;
+    }
+    return `${workText}, затем ${restText}`;
   }
-  const workText = `${work} ${plural(work, ['смена', 'смены', 'смен'])} подряд`;
-  return `${workText}, затем ${rest} ${plural(rest, ['выходной', 'выходных', 'выходных'])}`;
+
+  const workText = `${work} ${plural(work, ['дневная смена', 'дневные смены', 'дневных смен'])}`;
+  const restText = `${rest} ${plural(rest, ['выходной', 'выходных', 'выходных'])}`;
+  const nightText = `${source.nightDays} ${plural(source.nightDays, ['ночная смена', 'ночные смены', 'ночных смен'])}`;
+  const nightRestText = `${source.nightRestDays} ${plural(source.nightRestDays, ['выходной', 'выходных', 'выходных'])}`;
+  return `${workText} → ${restText} → ${nightText} → ${nightRestText}`;
+}
+
+function nightShiftHours(startTime, durationMin, dateStr) {
+  const base = localDateTime(dateStr, startTime) || localDateTime(localDateStr(new Date()), startTime);
+  if (!base) return 0;
+  return getNightHoursInInterval(base, new Date(base.getTime() + durationMin * 60_000));
+}
+
+function nightSummary(source) {
+  if (source.nightDays <= 0) return 'Не используются';
+  const nights = `${source.nightDays} ${plural(source.nightDays, ['ночная смена', 'ночные смены', 'ночных смен'])}`;
+  const rest = source.nightRestDays > 0
+    ? `, затем ${source.nightRestDays} ${plural(source.nightRestDays, ['выходной', 'выходных', 'выходных'])}`
+    : ', без выходных';
+  const hours = nightShiftHours(source.nightStart, source.shiftDurationMin, source.anchorDate);
+  const premium = source.rateMode === 'salary'
+    ? `+${Math.round(NIGHT_RATE * 100)}% за час (22:00–06:00)`
+    : `доплата +${Math.round(NIGHT_RATE * 100)}% — в режиме «Оклад»`;
+  return `${nights}${rest} · старт ${source.nightStart} · ночных ${formatHours(hours)} · ${premium}`;
 }
 
 function rateShort(source) {
-  if (source.rateMode === 'hour') return `${formatMoneyCompact(source.rate)}/час`;
-  return `${formatMoneyCompact(source.rate)}/смена`;
+  if (source.rateMode === 'salary') {
+    return `${formatMoneyCompact(netFromGross(getMonthlyBaseGross(source), source.taxEnabled))}/мес`;
+  }
+  if (source.rateMode === 'hour') {
+    return `${formatMoneyCompact(netFromGross(source.rate, source.taxEnabled))}/час`;
+  }
+  return `${formatMoneyCompact(getShiftPay(source))}/смена`;
 }
 
 function rateFull(source) {
+  if (source.rateMode === 'salary') {
+    return `Оклад ${formatMoneyCompact(source.salary)} × ${formatCoefficient(source.regionalCoefficient)} = ${formatMoneyCompact(getMonthlyBaseGross(source))}/мес до НДФЛ`;
+  }
   if (source.rateMode === 'hour') {
-    return `${formatMoneyCompact(source.rate)} за час · ${formatMoneyCompact(getShiftPay(source))} за смену`;
+    if (source.taxEnabled) {
+      return `${formatMoneyCompact(source.rate)}/час до НДФЛ · ${formatMoneyCompact(getShiftPay(source))} за смену на руки`;
+    }
+    return `${formatMoneyCompact(source.rate)}/час · ${formatMoneyCompact(getShiftPay(source))} за смену`;
+  }
+  if (source.taxEnabled) {
+    return `${formatMoneyCompact(source.rate)} за смену до НДФЛ · ${formatMoneyCompact(getShiftPay(source))} на руки`;
   }
   return `${formatMoneyCompact(source.rate)} за смену`;
+}
+
+function taxRowValue(source) {
+  if (!source.taxEnabled) return 'Не вычитается — суммы без НДФЛ';
+  const percent = Math.round(NDFL_RATE * 100);
+  if (source.rateMode === 'salary') {
+    const net = Math.round(getMonthlyBaseGross(source) * (1 - NDFL_RATE));
+    return `${percent}% · на руки ≈ ${formatMoneyCompact(net)}/мес (без ночных)`;
+  }
+  return `${percent}% · на руки ${formatMoneyCompact(getShiftPay(source))} за смену`;
 }
 
 function anchorLabel(source) {
   const p = partsFromDateStr(source.anchorDate);
   if (!p) return '—';
-  return `${p.day} ${MONTHS_GEN[p.month - 1]} ${p.year}, ${source.shiftStart}`;
+  return `${p.day} ${MONTHS_GEN[p.month - 1]} ${p.year}, ${source.shiftStart}${source.nightDays > 0 ? ' · дневная' : ''}`;
 }
 
 /* ==========================================================================
@@ -375,11 +479,12 @@ function renderNow(now = new Date()) {
     ? `${activeRange.text}${activeRange.nextDay ? ' +1' : ''}`
     : rateShort(settings);
   const heroMeta = active
-    ? `из <strong>${formatMoney(active.pay)}</strong> за смену`
+    ? `из <strong>${formatMoney(active.pay)}</strong> за смену${active.isNight ? ' · ночная' : ''}`
     : next
       ? `Следующая смена — <strong>${getDayLabelFor(next.dateStr, now)}</strong>, ${formatTime(next.start)}`
       : 'Смены не запланированы';
-  const kicker = isActive ? 'Начислено за смену' : 'Начислено сейчас';
+  const taxSuffix = settings.taxEnabled ? ' на руки' : '';
+  const kicker = isActive ? `Начислено за смену${taxSuffix}` : `Начислено сейчас${taxSuffix}`;
   let leftLabel = 'До следующей смены';
   let rightLabel = next ? formatCountdown(next.start.getTime() - now.getTime()) : '';
   if (active) {
@@ -397,7 +502,7 @@ function renderNow(now = new Date()) {
             <span class="date-tile-day">${partsFromDateStr(next.dateStr).day}</span>
           </div>
           <div class="next-info">
-            <span class="eyebrow">Следующая смена</span>
+            <span class="eyebrow">Следующая смена${next.isNight ? ' · ночная' : ''}</span>
             <strong class="next-title">${WEEKDAYS_FULL[getWeekdayIndex(next.dateStr)]}, ${getDayLabelFor(next.dateStr, now)}</strong>
             <span class="next-meta">${nextRange.text}${nextRange.nextDay ? ' +1' : ''} · ${formatMoneyCompact(next.pay)}</span>
           </div>
@@ -416,9 +521,13 @@ function renderNow(now = new Date()) {
       const weekday = getWeekdayIndex(day.dateStr);
       const isToday = day.dayNumber === localDayNumber(now);
       const time = day.shift ? formatTime(day.shift.start) : '—';
-      const aria = `${WEEKDAYS_FULL[weekday]}, ${day.day} ${MONTHS_GEN[p.month - 1]}${day.shift ? `, смена в ${time}` : ', выходной'}`;
+      const aria = `${WEEKDAYS_FULL[weekday]}, ${day.day} ${MONTHS_GEN[p.month - 1]}${day.shift ? `, ${day.shift.isNight ? 'ночная смена' : 'смена'} в ${time}` : ', выходной'}`;
+      const dayClasses = ['week-day'];
+      if (day.shift) dayClasses.push('is-work');
+      if (day.shift && day.shift.isNight) dayClasses.push('is-night');
+      if (isToday) dayClasses.push('is-today');
       return `
-        <button class="week-day${day.shift ? ' is-work' : ''}${isToday ? ' is-today' : ''}" type="button"
+        <button class="${dayClasses.join(' ')}" type="button"
           data-action="jump-schedule" data-date="${day.dateStr}" aria-label="${aria}">
           <span class="week-wd">${WEEKDAYS_SHORT[weekday]}</span>
           <span class="week-num">${p.day}</span>
@@ -463,7 +572,7 @@ function renderNow(now = new Date()) {
           <span class="stat-mark" aria-hidden="true">${icon('i-calendar')}</span>
         </div>
         <strong class="stat-value fit" id="stat-month" data-fit>${formatMoney(monthEarned)}</strong>
-        <span class="stat-sub">${MONTHS_NOM[now.getMonth()]}</span>
+        <span class="stat-sub">${MONTHS_NOM[now.getMonth()]}${settings.taxEnabled ? ' · на руки' : ''}</span>
       </div>
     </div>
 
@@ -575,7 +684,7 @@ function buildDayDetailHtml(dayNumber, dateStr, now) {
     const nextAfter = getNextShiftAfterDay(settings, dayNumber);
     const nextYear = nextAfter && partsFromDateStr(nextAfter.dateStr).year !== p.year;
     const nextNote = nextAfter
-      ? `В ${formatTime(nextAfter.start)} · ${formatShiftRange(nextAfter).text}${formatShiftRange(nextAfter).nextDay ? ' следующего дня' : ''} · ${formatMoneyCompact(nextAfter.pay)}`
+      ? `${nextAfter.isNight ? 'Ночная смена в' : 'В'} ${formatTime(nextAfter.start)} · ${formatShiftRange(nextAfter).text}${formatShiftRange(nextAfter).nextDay ? ' следующего дня' : ''} · ${formatMoneyCompact(nextAfter.pay)}`
       : 'Смены не запланированы';
     return `
       <section class="day-detail card" id="day-detail" data-shift-status="none">
@@ -587,7 +696,7 @@ function buildDayDetailHtml(dayNumber, dateStr, now) {
           <span class="detail-pill is-rest">Выходной</span>
         </div>
         <div class="detail-rest">
-          <div class="detail-rest-icon">${icon('i-moon')}</div>
+          <div class="detail-rest-icon">${icon('i-calendar')}</div>
           <p><strong>${nextAfter ? `Следующая смена — ${getDayLabel(nextAfter.dateStr, nextYear)}` : 'Следующая смена не найдена'}</strong>${nextNote}</p>
         </div>
       </section>`;
@@ -596,9 +705,45 @@ function buildDayDetailHtml(dayNumber, dateStr, now) {
   const status = getShiftStatus(shift, now);
   const range = formatShiftRange(shift);
   const pillText = { past: 'Завершена', active: 'Идёт сейчас', future: 'Предстоит' }[status];
-  const payLabel = { past: 'Заработано', active: 'Начислено', future: 'За смену' }[status];
-  const value = status === 'past' ? shift.pay : status === 'active' ? getEarnedForShift(shift, now) : shift.pay;
-  const eyebrow = status === 'active' ? 'Сейчас' : 'Смена';
+  const payBase = { past: 'Заработано', active: 'Начислено', future: 'За смену' }[status];
+  const payLabel = `${payBase}${shift.taxRate > 0 ? ' на руки' : ''}`;
+  const fullParts = {
+    baseGross: shift.basePayGross,
+    nightGross: shift.nightPayGross,
+    gross: shift.grossPay,
+    tax: shift.grossPay - shift.pay,
+    net: shift.pay,
+  };
+  const parts = status === 'active' ? getEarnedPartsForShift(shift, now) : fullParts;
+  const value = parts.net;
+  const eyebrow = status === 'active'
+    ? `Сейчас${shift.isNight ? ' · ночная смена' : ''}`
+    : shift.isNight
+      ? 'Ночная смена'
+      : 'Смена';
+
+  let breakdown = '';
+  const hasBreakdown = settings.rateMode === 'salary' || shift.taxRate > 0;
+  if (shift.grossPay > 0 && hasBreakdown) {
+    const rows = [];
+    if (settings.rateMode === 'salary') {
+      rows.push(`<div class="breakdown-row"><span>Оклад за смену</span><span id="detail-base">${formatMoney(parts.baseGross)}</span></div>`);
+      if (shift.nightPayGross > 0) {
+        rows.push(`<div class="breakdown-row"><span>Ночные ${formatHours(shift.nightHours)}</span><span id="detail-night">${formatMoney(parts.nightGross)}</span></div>`);
+      }
+    } else {
+      rows.push(`<div class="breakdown-row"><span>Начислено до НДФЛ</span><span id="detail-gross">${formatMoney(parts.gross)}</span></div>`);
+    }
+    if (shift.taxRate > 0) {
+      rows.push(`<div class="breakdown-row is-tax"><span>НДФЛ ${Math.round(shift.taxRate * 100)}%</span><span id="detail-tax">−${formatMoney(parts.tax)}</span></div>`);
+    }
+    const taxNoteText = shift.taxRate > 0 ? 'Сумма на руки — за вычетом НДФЛ.' : '';
+    breakdown = `
+      <div class="detail-breakdown" aria-label="Из чего складывается сумма">
+        ${rows.join('')}
+        ${taxNoteText ? `<p class="breakdown-note">${taxNoteText}</p>` : ''}
+      </div>`;
+  }
 
   let extra = '';
   if (status === 'active') {
@@ -614,7 +759,7 @@ function buildDayDetailHtml(dayNumber, dateStr, now) {
   }
 
   return `
-    <section class="day-detail card${status === 'active' ? ' is-active' : ''}" id="day-detail" data-shift-status="${status}">
+    <section class="day-detail card${status === 'active' ? ' is-active' : ''}${shift.isNight ? ' is-night' : ''}" id="day-detail" data-shift-status="${status}">
       <div class="detail-top">
         <div>
           <p class="detail-date-label">${eyebrow}</p>
@@ -626,12 +771,14 @@ function buildDayDetailHtml(dayNumber, dateStr, now) {
         <div>
           <span class="detail-label">Время смены</span>
           <div class="detail-time">${range.text}${range.nextDay ? ' <span class="time-plus">+1 день</span>' : ''}</div>
+          ${shift.nightHours > 0 ? `<span class="detail-sub">ночных часов: ${formatHours(shift.nightHours)}</span>` : ''}
         </div>
         <div class="detail-pay">
           <span class="detail-label">${payLabel}</span>
           <strong class="detail-amount fit" id="detail-amount" data-fit>${formatMoney(value)}</strong>
         </div>
       </div>
+      ${breakdown}
       ${extra}
     </section>`;
 }
@@ -644,23 +791,29 @@ function renderSchedule(now = new Date()) {
   const isCurrentMonth = year === now.getFullYear() && month === now.getMonth();
   const isFutureMonth = stats.monthStart.getTime() > now.getTime();
 
+  const summaryTax = settings.taxEnabled ? ' · на руки' : '';
   let summaryLabel;
   let summaryValue;
   if (isFutureMonth) {
-    summaryLabel = 'План на месяц';
+    summaryLabel = `План на месяц${summaryTax}`;
     summaryValue = stats.planned;
   } else if (isCurrentMonth) {
-    summaryLabel = 'Заработано с начала месяца';
+    summaryLabel = `Заработано с начала месяца${summaryTax}`;
     summaryValue = stats.earned;
   } else {
-    summaryLabel = 'Заработано за месяц';
+    summaryLabel = `Заработано за месяц${summaryTax}`;
     summaryValue = stats.earned;
   }
 
   const summarySep = '<span class="sep" aria-hidden="true"></span><span class="sr-only">, </span>';
+  const nightMeta = settings.rateMode === 'salary' && stats.nightShiftCount > 0
+    ? `${summarySep}<span>ночных ${stats.nightShiftCount} · ${formatHours(stats.nightHours)}</span>`
+    : '';
   const summaryMeta = isFutureMonth
-    ? `<span>${stats.shiftCount} ${shiftWord(stats.shiftCount)}</span>${summarySep}<span>по ${formatMoneyCompact(getShiftPay(settings))} за смену</span>`
-    : `<span>${stats.shiftCount} ${shiftWord(stats.shiftCount)}</span>${summarySep}<span>план ${formatMoney(stats.planned)}</span>`;
+    ? settings.rateMode === 'salary'
+      ? `<span>${stats.shiftCount} ${shiftWord(stats.shiftCount)}</span>${nightMeta}${summarySep}<span>оклад ${formatMoneyCompact(getMonthlyBaseGross(settings))}${settings.taxEnabled ? ' до НДФЛ' : ''}</span>`
+      : `<span>${stats.shiftCount} ${shiftWord(stats.shiftCount)}</span>${summarySep}<span>по ${formatMoneyCompact(getShiftPay(settings))} за смену</span>`
+    : `<span>${stats.shiftCount} ${shiftWord(stats.shiftCount)}</span>${summarySep}<span>план ${formatMoney(stats.planned)}</span>${nightMeta}`;
 
   const weekdaysHtml = WEEKDAYS_SHORT.map((label, index) => `<span${index >= 5 ? ' class="is-weekend"' : ''}>${label}</span>`).join('');
   const leading = weekdayIndexMondayFirst(year, month + 1, 1);
@@ -678,11 +831,12 @@ function renderSchedule(now = new Date()) {
     const isSelected = day === selectedDay;
     const classes = ['cal-day'];
     if (shift) classes.push('is-work');
+    if (shift && shift.isNight) classes.push('is-night');
     if (isToday) classes.push('is-today');
     if (isSelected) classes.push('is-selected');
     if (status === 'active') classes.push('is-live');
     const range = shift ? formatShiftRange(shift) : null;
-    const aria = `${WEEKDAYS_FULL[getWeekdayIndex(dateStr)]}, ${day} ${MONTHS_GEN[month]}${shift ? `, смена ${range.text}${range.nextDay ? ' следующего дня' : ''}` : ', выходной'}${status === 'active' ? ', идёт сейчас' : ''}`;
+    const aria = `${WEEKDAYS_FULL[getWeekdayIndex(dateStr)]}, ${day} ${MONTHS_GEN[month]}${shift ? `, ${shift.isNight ? 'ночная смена' : 'смена'} ${range.text}${range.nextDay ? ' следующего дня' : ''}` : ', выходной'}${status === 'active' ? ', идёт сейчас' : ''}`;
     cells.push(`
       <button class="${classes.join(' ')}" type="button" data-day="${day}" aria-label="${aria}" aria-pressed="${isSelected}">
         <span class="cal-num">${day}</span>
@@ -754,7 +908,12 @@ function updateScheduleLive(now = new Date()) {
     return;
   }
 
-  setFitText(document.getElementById('detail-amount'), formatMoney(getEarnedForShift(shift, now)));
+  const parts = getEarnedPartsForShift(shift, now);
+  setFitText(document.getElementById('detail-amount'), formatMoney(parts.net));
+  if (document.getElementById('detail-base')) setText('detail-base', formatMoney(parts.baseGross));
+  if (document.getElementById('detail-night')) setText('detail-night', formatMoney(parts.nightGross));
+  if (document.getElementById('detail-gross')) setText('detail-gross', formatMoney(parts.gross));
+  if (document.getElementById('detail-tax')) setText('detail-tax', `−${formatMoney(parts.tax)}`);
   const fill = document.getElementById('detail-progress');
   if (fill) fill.style.width = `${(getShiftProgress(shift, now) * 100).toFixed(3)}%`;
   setText('detail-remaining', formatDurationWords(shift.end.getTime() - now.getTime()));
@@ -807,9 +966,11 @@ function renderSettings() {
   if (!settings) return;
   const standalone = isStandalone();
   const rows = [
-    { iconName: 'i-repeat', label: 'График', value: capitalize(cycleTitle(settings)) },
+    { iconName: 'i-repeat', label: 'График', value: `${capitalize(cycleTitle(settings))} · цикл ${cycleLength(settings)} ${plural(cycleLength(settings), ['день', 'дня', 'дней'])}` },
     { iconName: 'i-clock', label: 'Длительность смены', value: formatDuration(settings.shiftDurationMin) },
-    { iconName: 'i-coins', label: 'Ставка', value: rateFull(settings) },
+    { iconName: 'i-moon', label: 'Ночные смены', value: nightSummary(settings) },
+    { iconName: 'i-coins', label: settings.rateMode === 'salary' ? 'Оклад' : 'Ставка', value: rateFull(settings) },
+    { iconName: 'i-percent', label: 'НДФЛ', value: taxRowValue(settings) },
     { iconName: 'i-calendar', label: 'Начало графика', value: anchorLabel(settings) },
   ];
 
@@ -885,10 +1046,17 @@ function defaultDraft() {
   return {
     rateMode: 'shift',
     rate: 5000,
+    salary: 0,
+    regionalCoefficient: 1,
+    taxEnabled: false,
+    taxTouched: false,
     workDays: 2,
     restDays: 2,
+    nightDays: 0,
+    nightRestDays: 2,
     shiftDurationMin: 720,
     shiftStart: '09:00',
+    nightStart: '20:00',
     anchorDate: localDateStr(new Date()),
   };
 }
@@ -897,16 +1065,29 @@ function draftFromSettings(source) {
   return {
     rateMode: source.rateMode,
     rate: source.rate,
+    salary: source.salary,
+    regionalCoefficient: source.regionalCoefficient,
+    taxEnabled: source.taxEnabled,
+    taxTouched: source.taxEnabled !== (source.rateMode === 'salary'),
     workDays: source.workDays,
     restDays: source.restDays,
+    nightDays: source.nightDays,
+    nightRestDays: source.nightRestDays,
     shiftDurationMin: source.shiftDurationMin,
     shiftStart: source.shiftStart,
+    nightStart: source.nightStart,
     anchorDate: source.anchorDate,
   };
 }
 
-function detectPreset(workDays, restDays) {
-  return Object.keys(PRESETS).find((key) => PRESETS[key].workDays === workDays && PRESETS[key].restDays === restDays) || null;
+function detectPreset(source) {
+  return (
+    Object.keys(PRESETS).find((key) => {
+      const preset = PRESETS[key];
+      if (preset.workDays !== source.workDays || preset.restDays !== source.restDays || preset.nightDays !== source.nightDays) return false;
+      return preset.nightDays === 0 || preset.nightRestDays === source.nightRestDays;
+    }) || null
+  );
 }
 
 function openSetup(mode) {
@@ -921,7 +1102,7 @@ function openSetup(mode) {
     : 'Настройки графика';
   dom.setupLead.textContent = onboarding
     ? 'Настройте график один раз — «Смена» посчитает заработок в реальном времени. Офлайн и даже когда приложение закрыто.'
-    : 'Поправьте ставку, цикл или начало отсчёта. После сохранения все суммы пересчитаются.';
+    : 'Поправьте оплату, цикл или начало отсчёта. После сохранения все суммы пересчитаются.';
   dom.setupTime.hidden = !onboarding;
   dom.setupClose.hidden = onboarding;
   dom.setupSaveLabel.textContent = onboarding ? 'Начать считать' : 'Сохранить';
@@ -953,6 +1134,15 @@ function renderSetupForm() {
   const durationButtons = DURATION_CHIPS.map(
     (item) => `<button class="chip" type="button" data-duration="${item.minutes}">${item.label}</button>`
   ).join('');
+  const stepper = (field, label, id, value, ariaMinus, ariaPlus) => `
+    <div class="stepper-field">
+      <span class="stepper-label">${label}</span>
+      <div class="stepper">
+        <button class="stepper-btn" type="button" data-step="${field}" data-delta="-1" aria-label="${ariaMinus}">−</button>
+        <output class="stepper-value" id="${id}" aria-live="polite">${value}</output>
+        <button class="stepper-btn" type="button" data-step="${field}" data-delta="1" aria-label="${ariaPlus}">+</button>
+      </div>
+    </div>`;
 
   dom.setupForm.innerHTML = `
     <section class="form-card">
@@ -960,18 +1150,42 @@ function renderSetupForm() {
         <span class="step-no">01</span>
         <div>
           <h3>Оплата</h3>
-          <p>Сколько вы зарабатываете</p>
+          <p>Оклад, ставка и НДФЛ</p>
         </div>
       </div>
-      <div class="segmented" role="group" aria-label="Тип ставки">
+      <div class="segmented segmented-3" role="group" aria-label="Тип оплаты">
+        <button type="button" data-rate-mode="salary">Оклад</button>
         <button type="button" data-rate-mode="shift">За смену</button>
         <button type="button" data-rate-mode="hour">За час</button>
       </div>
-      <div class="money-field">
-        <input id="rate-input" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" placeholder="0" aria-label="Ставка в рублях">
-        <span class="money-cur" aria-hidden="true">₽</span>
+      <div id="salary-block" hidden>
+        <div class="money-field">
+          <input id="salary-input" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" placeholder="0" aria-label="Оклад в рублях до вычета НДФЛ">
+          <span class="money-cur" aria-hidden="true">₽</span>
+        </div>
+        <label class="coef-field" for="coeff-input">
+          <span class="coef-label">Районный коэффициент</span>
+          <span class="coef-box">
+            <span class="coef-x" aria-hidden="true">×</span>
+            <input id="coeff-input" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" placeholder="1" aria-label="Районный коэффициент, от 1 до 5">
+          </span>
+        </label>
+      </div>
+      <div id="rate-block">
+        <div class="money-field">
+          <input id="rate-input" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" placeholder="0" aria-label="Ставка в рублях">
+          <span class="money-cur" aria-hidden="true">₽</span>
+        </div>
       </div>
       <p class="field-hint" id="rate-hint"></p>
+      <label class="switch-row" for="tax-toggle">
+        <span class="switch-copy">
+          <strong>Вычитать НДФЛ 13%</strong>
+          <span>Показывать суммы на руки</span>
+        </span>
+        <input class="switch-input" id="tax-toggle" type="checkbox" role="switch">
+        <span class="switch-track" aria-hidden="true"></span>
+      </label>
     </section>
 
     <section class="form-card">
@@ -979,29 +1193,21 @@ function renderSetupForm() {
         <span class="step-no">02</span>
         <div>
           <h3>График работы</h3>
-          <p>Цикл смен и отдыха</p>
+          <p>Цикл дневных и ночных смен</p>
         </div>
       </div>
       <div class="chips" role="group" aria-label="Шаблон графика">${presetButtons}</div>
-      <div class="stepper-grid">
-        <div class="stepper-field">
-          <span class="stepper-label">Смен подряд</span>
-          <div class="stepper">
-            <button class="stepper-btn" type="button" data-step="workDays" data-delta="-1" aria-label="Уменьшить число смен подряд">−</button>
-            <output class="stepper-value" id="work-value" aria-live="polite">2</output>
-            <button class="stepper-btn" type="button" data-step="workDays" data-delta="1" aria-label="Увеличить число смен подряд">+</button>
-          </div>
-        </div>
-        <div class="stepper-field">
-          <span class="stepper-label">Выходных</span>
-          <div class="stepper">
-            <button class="stepper-btn" type="button" data-step="restDays" data-delta="-1" aria-label="Уменьшить число выходных">−</button>
-            <output class="stepper-value" id="rest-value" aria-live="polite">2</output>
-            <button class="stepper-btn" type="button" data-step="restDays" data-delta="1" aria-label="Увеличить число выходных">+</button>
-          </div>
-        </div>
+      <div class="stepper-grid stepper-grid-4">
+        ${stepper('workDays', 'Дневных смен', 'work-value', 2, 'Уменьшить число дневных смен', 'Увеличить число дневных смен')}
+        ${stepper('restDays', 'Выходных', 'rest-value', 2, 'Уменьшить число выходных после дневных смен', 'Увеличить число выходных после дневных смен')}
+        ${stepper('nightDays', 'Ночных смен', 'night-value', 0, 'Уменьшить число ночных смен', 'Увеличить число ночных смен')}
+        ${stepper('nightRestDays', 'Выходных после ночных', 'night-rest-value', 2, 'Уменьшить число выходных после ночных смен', 'Увеличить число выходных после ночных смен')}
       </div>
       <p class="field-hint" id="cycle-hint"></p>
+      <label class="time-field" id="night-start-field" for="night-start">
+        <span class="time-field-label">Начало ночной смены</span>
+        <input id="night-start" type="time" autocomplete="off">
+      </label>
 
       <div class="form-divider"></div>
       <span class="sub-label" id="duration-label">Длительность смены</span>
@@ -1047,6 +1253,11 @@ function cacheSetupEls() {
   const byId = (id) => document.getElementById(id);
   setupEls = {
     rateInput: byId('rate-input'),
+    salaryInput: byId('salary-input'),
+    coeffInput: byId('coeff-input'),
+    taxToggle: byId('tax-toggle'),
+    salaryBlock: byId('salary-block'),
+    rateBlock: byId('rate-block'),
     rateHint: byId('rate-hint'),
     cycleHint: byId('cycle-hint'),
     anchorHint: byId('anchor-hint'),
@@ -1054,8 +1265,12 @@ function cacheSetupEls() {
     durMinutes: byId('dur-minutes'),
     anchorDate: byId('anchor-date'),
     anchorTime: byId('anchor-time'),
+    nightStart: byId('night-start'),
+    nightStartField: byId('night-start-field'),
     workValue: byId('work-value'),
     restValue: byId('rest-value'),
+    nightValue: byId('night-value'),
+    nightRestValue: byId('night-rest-value'),
   };
 }
 
@@ -1066,13 +1281,31 @@ function clampDuration(value) {
 
 function syncSetupForm(force = false) {
   if (!draft) return;
-  const { rateInput, durHours, durMinutes, anchorDate, anchorTime } = setupEls;
+  const { rateInput, salaryInput, coeffInput, taxToggle, durHours, durMinutes, anchorDate, anchorTime, nightStart } = setupEls;
   const active = document.activeElement;
+  const isSalary = draft.rateMode === 'salary';
+
+  setupEls.salaryBlock.hidden = !isSalary;
+  setupEls.rateBlock.hidden = isSalary;
+  setupEls.nightStartField.hidden = draft.nightDays <= 0;
 
   if (force || active !== rateInput) {
     rateInput.value = draft.rate > 0 ? formatRateInput(draft.rate) : '';
   }
-  if (!force) rateInput.classList.remove('is-invalid');
+  if (force || active !== salaryInput) {
+    salaryInput.value = draft.salary > 0 ? formatRateInput(draft.salary) : '';
+  }
+  if (force || active !== coeffInput) {
+    coeffInput.value = formatCoefficientInput(draft.regionalCoefficient);
+  }
+  if (!force) {
+    rateInput.classList.remove('is-invalid');
+    salaryInput.classList.remove('is-invalid');
+    coeffInput.classList.remove('is-invalid');
+  }
+  taxToggle.checked = Boolean(draft.taxEnabled);
+  const switchRow = taxToggle.closest('.switch-row');
+  if (switchRow) switchRow.classList.toggle('is-on', Boolean(draft.taxEnabled));
 
   dom.setupForm.querySelectorAll('[data-rate-mode]').forEach((button) => {
     const selected = button.dataset.rateMode === draft.rateMode;
@@ -1080,7 +1313,7 @@ function syncSetupForm(force = false) {
     button.setAttribute('aria-pressed', String(selected));
   });
 
-  const preset = detectPreset(draft.workDays, draft.restDays);
+  const preset = detectPreset(draft);
   dom.setupForm.querySelectorAll('[data-preset]').forEach((button) => {
     const selected = button.dataset.preset === preset;
     button.classList.toggle('is-active', selected);
@@ -1089,14 +1322,16 @@ function syncSetupForm(force = false) {
 
   setupEls.workValue.textContent = String(draft.workDays);
   setupEls.restValue.textContent = String(draft.restDays);
+  setupEls.nightValue.textContent = String(draft.nightDays);
+  setupEls.nightRestValue.textContent = String(draft.nightRestDays);
 
   dom.setupForm.querySelectorAll('[data-step]').forEach((button) => {
     const field = button.dataset.step;
+    const config = STEP_FIELDS[field];
+    if (!config) return;
     const delta = Number(button.dataset.delta);
-    const current = field === 'workDays' ? draft.workDays : draft.restDays;
-    const min = field === 'workDays' ? WORK_MIN : REST_MIN;
-    const max = field === 'workDays' ? WORK_MAX : REST_MAX;
-    button.disabled = delta < 0 ? current <= min : current >= max;
+    const current = draft[field];
+    button.disabled = delta < 0 ? current <= config.min : current >= config.max;
   });
 
   const duration = clampDuration(draft.shiftDurationMin);
@@ -1109,34 +1344,82 @@ function syncSetupForm(force = false) {
     button.setAttribute('aria-pressed', String(selected));
   });
 
+  if (force || active !== nightStart) nightStart.value = draft.nightStart || '';
   anchorDate.value = draft.anchorDate || '';
   anchorTime.value = draft.shiftStart || '';
 
   updateSetupHints();
 }
 
+function formatClockAfter(startTime, durationMin) {
+  const parsed = parseTimeStr(startTime);
+  if (!parsed) return '';
+  const total = ((parsed.totalMinutes + durationMin) % 1440 + 1440) % 1440;
+  return `${pad2(Math.floor(total / 60))}:${pad2(total % 60)}`;
+}
+
 function updateSetupHints() {
   if (!draft) return;
   const rate = Number.isFinite(draft.rate) ? draft.rate : 0;
+  const salary = Number.isFinite(draft.salary) ? draft.salary : 0;
+  const coeff = Number.isFinite(draft.regionalCoefficient) ? draft.regionalCoefficient : 0;
   const duration = draft.shiftDurationMin;
+  const percent = Math.round(NDFL_RATE * 100);
+  const netFactor = 1 - NDFL_RATE;
+  const now = new Date();
 
-  if (draft.rateMode === 'hour') {
+  if (draft.rateMode === 'salary') {
+    if (salary > 0 && coeff >= COEFF_MIN && coeff <= COEFF_MAX) {
+      const gross = salary * coeff;
+      const net = Math.round(gross * (draft.taxEnabled ? netFactor : 1));
+      const norm = getMonthNormHours(now.getFullYear(), now.getMonth());
+      const netText = draft.taxEnabled
+        ? ` ${percent}% НДФЛ — на руки ≈ <strong>${escapeHtml(formatMoneyCompact(net))}</strong> в месяц.`
+        : '';
+      setupEls.rateHint.innerHTML = `Оклад <strong>${escapeHtml(formatMoneyCompact(salary))}</strong> × коэффициент ${escapeHtml(formatCoefficient(coeff))} = <strong>${escapeHtml(formatMoneyCompact(gross))}</strong> в месяц до НДФЛ.${netText} Норма ${escapeHtml(MONTHS_GEN[now.getMonth()])} ${now.getFullYear()} — ${norm} ч; ночной час — 40% часовой ставки.`;
+    } else {
+      setupEls.rateHint.textContent = 'Укажите оклад до районного коэффициента и НДФЛ. Коэффициент — от 1 до 5, например 1,3.';
+    }
+  } else if (draft.rateMode === 'hour') {
     if (rate > 0 && duration > 0) {
-      setupEls.rateHint.innerHTML = `За смену ${escapeHtml(formatDuration(duration))} выйдет <strong>${escapeHtml(formatMoneyCompact((rate * duration) / 60))}</strong>.`;
+      const grossShift = (rate * duration) / 60;
+      const netShift = grossShift * (draft.taxEnabled ? netFactor : 1);
+      const taxText = draft.taxEnabled ? ` до НДФЛ, на руки — <strong>${escapeHtml(formatMoneyCompact(netShift))}</strong>` : '';
+      setupEls.rateHint.innerHTML = `За смену ${escapeHtml(formatDuration(duration))} выйдет <strong>${escapeHtml(formatMoneyCompact(grossShift))}</strong>${taxText}.`;
     } else {
       setupEls.rateHint.textContent = 'Укажите ставку за один час работы.';
     }
+  } else if (draft.taxEnabled && rate > 0) {
+    setupEls.rateHint.innerHTML = `Ставка за смену до НДФЛ. На руки — <strong>${escapeHtml(formatMoneyCompact(rate * netFactor))}</strong> за смену.`;
   } else {
     setupEls.rateHint.textContent = 'Столько вы получаете за одну полную смену.';
   }
 
-  const cycleLength = draft.workDays + draft.restDays;
-  setupEls.cycleHint.innerHTML = `${escapeHtml(cycleSummary(draft))}. Цикл — ${cycleLength} ${plural(cycleLength, ['день', 'дня', 'дней'])}.`;
+  const cycleLen = cycleLength(draft);
+  let cycleText = `${cycleSummary(draft)}. Цикл — ${cycleLen} ${plural(cycleLen, ['день', 'дня', 'дней'])}.`;
+  if (draft.nightDays > 0) {
+    const hours = nightShiftHours(draft.nightStart, duration, draft.anchorDate);
+    const endClock = formatClockAfter(draft.nightStart, duration);
+    const range = `${draft.nightStart}–${endClock}`;
+    if (hours > 0) {
+      const payNote = draft.rateMode === 'salary'
+        ? `ночных часов ${formatHours(hours)} за смену, доплата 40% часовой ставки месяца.`
+        : `ночных часов ${formatHours(hours)} за смену; доплата 40% действует в режиме «Оклад».`;
+      cycleText += ` Ночная смена ${range}: ${payNote} Ночное окно — 22:00–06:00.`;
+    } else {
+      cycleText += ` Ночная смена ${range} не попадает в ночные часы 22:00–06:00 — проверьте время начала.`;
+    }
+  }
+  setupEls.cycleHint.textContent = cycleText;
 
   if (draft.anchorDate && partsFromDateStr(draft.anchorDate) && parseTimeStr(draft.shiftStart)) {
-    setupEls.anchorHint.innerHTML = `<strong>${escapeHtml(getDayLabelFull(draft.anchorDate))}, ${escapeHtml(draft.shiftStart)}</strong> — первая смена. Дальше — ${escapeHtml(cycleTitle(draft))}.`;
+    const firstWord = draft.nightDays > 0 ? 'первая дневная смена' : 'первая смена';
+    const nextText = draft.nightDays > 0 ? cycleSummary(draft) : cycleTitle(draft);
+    setupEls.anchorHint.innerHTML = `<strong>${escapeHtml(getDayLabelFull(draft.anchorDate))}, ${escapeHtml(draft.shiftStart)}</strong> — ${firstWord}. Дальше — ${escapeHtml(nextText)}.`;
   } else {
-    setupEls.anchorHint.textContent = 'Укажите дату и время начала первой смены.';
+    setupEls.anchorHint.textContent = draft.nightDays > 0
+      ? 'Укажите дату и время начала первой дневной смены.'
+      : 'Укажите дату и время начала первой смены.';
   }
 }
 
@@ -1158,6 +1441,20 @@ function sanitizeRateTyping(raw) {
   return intPart;
 }
 
+function sanitizeCoeffTyping(raw) {
+  const value = String(raw)
+    .replace(/\s/g, '')
+    .replace(/[^\d.,]/g, '')
+    .replace(/\./g, ',');
+  const parts = value.split(',');
+  const intPart = parts[0].replace(/^0+(?=\d)/, '').slice(0, 1);
+  if (parts.length > 1) {
+    const frac = parts.slice(1).join('').slice(0, 2);
+    return `${intPart || '0'},${frac}`;
+  }
+  return intPart;
+}
+
 function commitDurationInputs() {
   if (!draft) return;
   const hours = parseInt(setupEls.durHours.value, 10);
@@ -1170,11 +1467,16 @@ function commitDurationInputs() {
 function setRateMode(mode) {
   if (!draft || mode === draft.rateMode) return;
   const duration = draft.shiftDurationMin;
-  if (draft.rate > 0 && duration > 0) {
+  const wasRateMode = draft.rateMode === 'shift' || draft.rateMode === 'hour';
+  const isRateMode = mode === 'shift' || mode === 'hour';
+  if (wasRateMode && isRateMode && draft.rate > 0 && duration > 0) {
     const hours = duration / 60;
     draft.rate = Math.round((mode === 'hour' ? draft.rate / hours : draft.rate * hours) * 100) / 100;
+  } else if (isRateMode && (!wasRateMode || !(draft.rate > 0))) {
+    draft.rate = mode === 'hour' ? 500 : 5000;
   }
   draft.rateMode = mode;
+  if (!draft.taxTouched) draft.taxEnabled = mode === 'salary';
   syncSetupForm(true);
 }
 
@@ -1192,9 +1494,11 @@ function handleSetupClick(event) {
   if (presetButton) {
     const preset = PRESETS[presetButton.dataset.preset];
     if (!preset) return;
-    if (detectPreset(draft.workDays, draft.restDays) !== presetButton.dataset.preset) {
+    if (detectPreset(draft) !== presetButton.dataset.preset) {
       draft.workDays = preset.workDays;
       draft.restDays = preset.restDays;
+      draft.nightDays = preset.nightDays;
+      draft.nightRestDays = preset.nightRestDays;
       draft.shiftDurationMin = preset.duration;
     }
     syncSetupForm(true);
@@ -1205,9 +1509,10 @@ function handleSetupClick(event) {
   if (stepButton) {
     if (stepButton.disabled) return;
     const field = stepButton.dataset.step;
+    const config = STEP_FIELDS[field];
+    if (!config) return;
     const delta = Number(stepButton.dataset.delta);
-    if (field === 'workDays') draft.workDays = clamp(draft.workDays + delta, WORK_MIN, WORK_MAX);
-    if (field === 'restDays') draft.restDays = clamp(draft.restDays + delta, REST_MIN, REST_MAX);
+    draft[field] = clamp(draft[field] + delta, config.min, config.max);
     syncSetupForm(true);
     return;
   }
@@ -1231,6 +1536,22 @@ function handleSetupInput(event) {
     return;
   }
 
+  if (target === setupEls.salaryInput) {
+    target.value = sanitizeRateTyping(target.value);
+    draft.salary = parseFloat(target.value.replace(',', '.')) || 0;
+    target.classList.remove('is-invalid');
+    syncSetupForm(false);
+    return;
+  }
+
+  if (target === setupEls.coeffInput) {
+    target.value = sanitizeCoeffTyping(target.value);
+    draft.regionalCoefficient = parseFloat(target.value.replace(',', '.')) || 0;
+    target.classList.remove('is-invalid');
+    syncSetupForm(false);
+    return;
+  }
+
   if (target === setupEls.durHours || target === setupEls.durMinutes) {
     target.value = target.value.replace(/\D/g, '').slice(0, 2);
     const hours = clamp(parseInt(setupEls.durHours.value, 10) || 0, 0, 24);
@@ -1249,6 +1570,12 @@ function handleSetupInput(event) {
   if (target === setupEls.anchorTime) {
     draft.shiftStart = target.value;
     syncSetupForm(false);
+    return;
+  }
+
+  if (target === setupEls.nightStart) {
+    draft.nightStart = target.value;
+    syncSetupForm(false);
   }
 }
 
@@ -1256,7 +1583,11 @@ function handleSetupChange(event) {
   const target = event.target;
   if (target === setupEls.durHours || target === setupEls.durMinutes) {
     commitDurationInputs();
-  } else if (target === setupEls.anchorDate || target === setupEls.anchorTime) {
+  } else if (target === setupEls.taxToggle) {
+    draft.taxEnabled = target.checked;
+    draft.taxTouched = true;
+    syncSetupForm(false);
+  } else if (target === setupEls.anchorDate || target === setupEls.anchorTime || target === setupEls.nightStart) {
     handleSetupInput(event);
   }
 }
@@ -1268,6 +1599,24 @@ function handleSetupFocusOut(event) {
   if (target === setupEls.rateInput) {
     if (draft.rate > 0) {
       draft.rate = Math.round(draft.rate * 100) / 100;
+      target.classList.remove('is-invalid');
+    }
+    syncSetupForm(true);
+    return;
+  }
+
+  if (target === setupEls.salaryInput) {
+    if (draft.salary > 0) {
+      draft.salary = Math.round(draft.salary * 100) / 100;
+      target.classList.remove('is-invalid');
+    }
+    syncSetupForm(true);
+    return;
+  }
+
+  if (target === setupEls.coeffInput) {
+    if (Number.isFinite(draft.regionalCoefficient)) {
+      draft.regionalCoefficient = Math.round(draft.regionalCoefficient * 100) / 100;
       target.classList.remove('is-invalid');
     }
     syncSetupForm(true);
@@ -1287,13 +1636,28 @@ function scrollToField(field) {
 
 function showSetupError(message, candidate) {
   showToast(message, 3400);
-  if (!(candidate.rate > 0) || candidate.rate > 100_000_000) {
+  if (candidate.rateMode === 'salary') {
+    if (!(candidate.salary > 0) || candidate.salary > 100_000_000) {
+      setupEls.salaryInput.classList.add('is-invalid');
+      scrollToField(setupEls.salaryInput);
+      return;
+    }
+    if (!(candidate.regionalCoefficient >= COEFF_MIN && candidate.regionalCoefficient <= COEFF_MAX)) {
+      setupEls.coeffInput.classList.add('is-invalid');
+      scrollToField(setupEls.coeffInput);
+      return;
+    }
+  } else if (!(candidate.rate > 0) || candidate.rate > 100_000_000) {
     setupEls.rateInput.classList.add('is-invalid');
     scrollToField(setupEls.rateInput);
     return;
   }
   if (!(candidate.shiftDurationMin >= 1 && candidate.shiftDurationMin <= MAX_DURATION)) {
     scrollToField(setupEls.durHours);
+    return;
+  }
+  if (candidate.nightDays > 0 && !parseTimeStr(candidate.nightStart)) {
+    scrollToField(setupEls.nightStart);
     return;
   }
   if (!parseTimeStr(candidate.shiftStart)) {
@@ -1307,14 +1671,20 @@ function showSetupError(message, candidate) {
 
 function commitSetup() {
   if (!draft || setupMode === null) return;
-  const rateValue = parseFloat(String(setupEls.rateInput.value).replace(/\s/g, '').replace(',', '.')) || 0;
+  const readNumber = (value) => parseFloat(String(value).replace(/\s/g, '').replace(',', '.')) || 0;
   const candidate = {
     rateMode: draft.rateMode,
-    rate: Math.round(rateValue * 100) / 100,
+    rate: Math.round(readNumber(setupEls.rateInput.value) * 100) / 100,
+    salary: Math.round(readNumber(setupEls.salaryInput.value) * 100) / 100,
+    regionalCoefficient: Math.round(readNumber(setupEls.coeffInput.value) * 100) / 100,
+    taxEnabled: Boolean(draft.taxEnabled),
     workDays: draft.workDays,
     restDays: draft.restDays,
+    nightDays: draft.nightDays,
+    nightRestDays: draft.nightRestDays,
     shiftDurationMin: draft.shiftDurationMin,
     shiftStart: draft.shiftStart,
+    nightStart: draft.nightStart,
     anchorDate: draft.anchorDate,
   };
 

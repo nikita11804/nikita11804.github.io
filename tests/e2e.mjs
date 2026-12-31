@@ -216,10 +216,16 @@ test('онбординг: пресеты, перевод ставки, вали�
     assert.deepEqual(stored, {
       rateMode: 'hour',
       rate: 750.55,
+      salary: 0,
+      regionalCoefficient: 1,
+      taxEnabled: false,
       workDays: 5,
       restDays: 2,
+      nightDays: 0,
+      nightRestDays: 2,
       shiftDurationMin: 480,
       shiftStart: '08:30',
+      nightStart: '20:00',
       anchorDate: '2026-12-31',
     });
     const home = await homeInfo(page);
@@ -665,6 +671,337 @@ test('настройки: редактирование, отмена, тост, 
   }
 });
 
+const SALARY_SETTINGS = {
+  rateMode: 'salary',
+  rate: 5000,
+  salary: 150900,
+  regionalCoefficient: 1.3,
+  taxEnabled: true,
+  workDays: 2,
+  restDays: 2,
+  nightDays: 2,
+  nightRestDays: 2,
+  shiftDurationMin: 720,
+  shiftStart: '08:00',
+  nightStart: '20:00',
+  anchorDate: '2026-10-01',
+};
+
+test('оклад, районный коэффициент, НДФЛ и смены 2 день / 2 отдых / 2 ночь / 2 отдых', async () => {
+  const { context, page, pageLogs } = await openPage({ parts: [2026, 10, 5, 22, 0, 0], width: 375, height: 812 });
+  try {
+    // Онбординг: выбираем оклад.
+    await page.click('[data-rate-mode="salary"]');
+    await wait(page, 200);
+    assert.equal(await page.locator('#salary-block').isVisible(), true);
+    assert.equal(await page.locator('#rate-block').isHidden(), true);
+    assert.equal(await page.locator('#tax-toggle').isChecked(), true);
+    assert.equal(await page.locator('#salary-input').inputValue(), '');
+    assert.equal(await page.locator('#coeff-input').inputValue(), '1');
+
+    await page.fill('#salary-input', '150900');
+    await page.locator('#salary-input').blur();
+    await page.fill('#coeff-input', '1,3');
+    await page.locator('#coeff-input').blur();
+    assert.equal(await page.locator('#coeff-input').inputValue(), '1,3');
+    assert.equal(
+      norm(await page.locator('#rate-hint').innerText()),
+      'Оклад 150 900 ₽ × коэффициент 1,3 = 196 170 ₽ в месяц до НДФЛ. 13% НДФЛ — на руки ≈ 170 668 ₽ в месяц. Норма октября 2026 — 176 ч; ночной час — 40% часовой ставки.'
+    );
+
+    // Пресет 2/2/2/2: 2 дневные, 2 выходных, 2 ночные, 2 выходных.
+    await page.click('[data-preset="2/2/2/2"]');
+    await wait(page, 200);
+    assert.equal(await page.locator('[data-preset].is-active').getAttribute('data-preset'), '2/2/2/2');
+    assert.equal(await page.locator('#work-value').innerText(), '2');
+    assert.equal(await page.locator('#rest-value').innerText(), '2');
+    assert.equal(await page.locator('#night-value').innerText(), '2');
+    assert.equal(await page.locator('#night-rest-value').innerText(), '2');
+    assert.equal(await page.locator('[data-duration].is-active').getAttribute('data-duration'), '720');
+    assert.equal(await page.locator('#night-start-field').isVisible(), true);
+    assert.equal(await page.locator('#night-start').inputValue(), '20:00');
+    assert.equal(
+      norm(await page.locator('#cycle-hint').innerText()),
+      '2 дневные смены → 2 выходных → 2 ночные смены → 2 выходных. Цикл — 8 дней. Ночная смена 20:00–08:00: ночных часов 8 ч за смену, доплата 40% часовой ставки месяца. Ночное окно — 22:00–06:00.'
+    );
+
+    await page.fill('#anchor-date', '2026-10-01');
+    await page.fill('#anchor-time', '08:00');
+    await wait(page, 200);
+    assert.equal(
+      norm(await page.locator('#anchor-hint').innerText()),
+      '1 октября 2026, 08:00 — первая дневная смена. Дальше — 2 дневные смены → 2 выходных → 2 ночные смены → 2 выходных.'
+    );
+
+    // Валидация оклада и коэффициента.
+    await page.fill('#salary-input', '0');
+    await page.click('#setup-save');
+    await wait(page, 160);
+    assert.equal(norm(await page.locator('#toast').innerText()), 'Укажите оклад больше нуля');
+    assert.equal(await page.locator('#salary-input').evaluate((el) => el.classList.contains('is-invalid')), true);
+    assert.equal(await page.locator('#setup').isVisible(), true);
+
+    await page.fill('#salary-input', '150900');
+    await page.fill('#coeff-input', '0,5');
+    await page.click('#setup-save');
+    await wait(page, 160);
+    assert.equal(norm(await page.locator('#toast').innerText()), 'Районный коэффициент — от 1 до 5 (например, 1,3)');
+    assert.equal(await page.locator('#coeff-input').evaluate((el) => el.classList.contains('is-invalid')), true);
+    assert.equal(await page.locator('#setup').isVisible(), true);
+
+    await page.fill('#coeff-input', '1,3');
+    await page.locator('#coeff-input').blur();
+    await page.click('#setup-save');
+    await wait(page, 350);
+    assert.equal(await page.locator('#setup').isHidden(), true);
+    assert.equal(await page.locator('#main').isVisible(), true);
+
+    const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('smena.settings.v1')));
+    assert.deepEqual(stored, SALARY_SETTINGS);
+
+    // Главный экран: идёт ночная смена 5 октября 20:00–08:00, оклад × 1,3, НДФЛ 13%.
+    await page.evaluate(() => window.__setTime(2026, 10, 5, 23, 0, 0));
+    await wait(page, 260);
+    const home = await homeInfo(page);
+    assert.equal(home.state, 'СМЕНА ИДЁТ');
+    assert.equal(home.tag, '20:00 — 08:00 +1');
+    assert.equal(home.kicker, 'Начислено за смену на руки');
+    assert.equal(home.meta, 'из 13 769,80 ₽ за смену · ночная');
+    const hero = moneyNumber(home.hero);
+    // За 3 часа: оклад 3/12 + 1 ночной час (22:00–23:00), минус НДФЛ.
+    assert.ok(hero > 3048 && hero < 3062, `hero=${hero}`);
+    assert.ok(moneyNumber(home.today) > 3048 && moneyNumber(home.today) < 3062, `today=${home.today}`);
+    // За месяц: 2 дневные смены + 3 часа ночной 5 октября, минус НДФЛ.
+    assert.ok(moneyNumber(home.month) > 24382 && moneyNumber(home.month) < 24396, `month=${home.month}`);
+    assert.match(home.month, /₽$/);
+    assert.match(home.right, /^Осталось 8 ч 5[89] мин$/);
+    assert.match(home.left, /^Прошло 3 ч 00 мин$/);
+    assert.match(home.next, /СЛЕДУЮЩАЯ СМЕНА · НОЧНАЯ/);
+    assert.match(home.next, /вторник, 6 октября/);
+    assert.match(norm(home.next), /20:00 — 08:00 \+1 · 13 769,80 ₽/);
+    assert.equal(home.weekToday, 'ПН 5 20:00');
+    assert.equal(await page.locator('.week-day.is-night').count(), 2);
+    assert.equal(home.overflowX, 0);
+    assert.ok(home.heroOverflow <= 1, `heroOverflow=${home.heroOverflow}`);
+    assert.equal(norm(await text(page, '.stat-card:nth-child(2) .stat-sub')), 'октябрь · на руки');
+
+    // График: октябрь 2026, 16 смен, из них 8 ночных по 8 часов.
+    await page.click('.tab[data-tab="schedule"]');
+    await wait(page, 320);
+    const sched = await page.evaluate(() => {
+      const tc = (selector) => document.querySelector(selector)?.textContent?.replace(/\u00A0/g, ' ').replace(/\s+/g, ' ').trim() ?? null;
+      return {
+        heading: tc('.view-head h1'),
+        label: tc('.summary-label'),
+        summary: tc('.summary-amount'),
+        meta: tc('.summary-meta'),
+        selectedDay: document.querySelector('.cal-day.is-selected')?.dataset.day,
+        workDays: document.querySelectorAll('.cal-day.is-work').length,
+        nightDays: document.querySelectorAll('.cal-day.is-night').length,
+        liveDays: document.querySelectorAll('.cal-day.is-live').length,
+        overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      };
+    });
+    assert.equal(sched.heading, 'Октябрь 2026');
+    assert.equal(sched.label, 'Заработано с начала месяца · на руки');
+    assert.ok(moneyNumber(sched.summary) > 24382 && moneyNumber(sched.summary) < 24396, `summary=${sched.summary}`);
+    assert.equal(sched.meta, '16 смен, план 195 492,32 ₽, ночных 8 · 64 ч');
+    assert.equal(sched.selectedDay, '5');
+    assert.equal(sched.workDays, 16);
+    assert.equal(sched.nightDays, 8);
+    assert.equal(sched.liveDays, 1);
+    assert.equal(sched.overflowX, 0);
+
+    let detail = norm(await text(page, '#day-detail'));
+    assert.match(detail, /Сейчас · ночная смена/i);
+    assert.match(detail, /Понедельник, 5 октября/);
+    assert.match(detail, /Идёт сейчас/);
+    assert.match(detail, /20:00 — 08:00 \+1 день/);
+    assert.match(detail, /ночных часов: 8 ч/);
+    assert.match(detail, /Начислено на руки/);
+    assert.match(detail, /Оклад за смену/);
+    assert.match(detail, /Ночные 8 ч/);
+    assert.match(detail, /НДФЛ 13%/);
+    assert.match(detail, /Сумма на руки — за вычетом НДФЛ/);
+
+    const nightParts = await page.evaluate(() => {
+      const t = (selector) => document.querySelector(selector)?.innerText ?? null;
+      return { amount: t('#detail-amount'), base: t('#detail-base'), night: t('#detail-night'), tax: t('#detail-tax') };
+    });
+    const baseNow = moneyNumber(nightParts.base);
+    const nightNow = moneyNumber(nightParts.night);
+    const taxNow = moneyNumber(nightParts.tax);
+    const netNow = moneyNumber(nightParts.amount);
+    assert.ok(baseNow > 3059 && baseNow < 3066, `base=${baseNow}`);
+    assert.ok(nightNow > 445 && nightNow < 446.5, `night=${nightNow}`);
+    assert.ok(taxNow > 455 && taxNow < 457.5, `tax=${taxNow}`);
+    assert.ok(Math.abs(baseNow + nightNow - taxNow - netNow) <= 0.02, 'части смены должны сходиться с суммой на руки');
+
+    // Дневная смена 1 октября: завершена, без ночных, с НДФЛ.
+    await page.click('.cal-day[data-day="1"]');
+    await wait(page, 260);
+    detail = norm(await text(page, '#day-detail'));
+    assert.match(detail, /СМЕНА Четверг, 1 октября/);
+    assert.match(detail, /Завершена/);
+    assert.match(detail, /08:00 — 20:00/);
+    assert.match(detail, /Заработано на руки/);
+    assert.match(detail, /10 666,74 ₽/);
+    assert.match(detail, /Оклад за смену/);
+    assert.match(detail, /12 260,63 ₽/);
+    assert.match(detail, /1 593,88 ₽/);
+    assert.doesNotMatch(detail, /Ночные/);
+
+    // Ноябрь: план месяца и оклад в сводке.
+    await page.click('[data-month-delta="1"]');
+    await wait(page, 320);
+    const nov = await page.evaluate(() => {
+      const tc = (selector) => document.querySelector(selector)?.textContent?.replace(/\u00A0/g, ' ').replace(/\s+/g, ' ').trim() ?? null;
+      return {
+        heading: tc('.view-head h1'),
+        label: tc('.summary-label'),
+        summary: tc('.summary-amount'),
+        meta: tc('.summary-meta'),
+        workDays: document.querySelectorAll('.cal-day.is-work').length,
+        nightDays: document.querySelectorAll('.cal-day.is-night').length,
+      };
+    });
+    assert.equal(nov.heading, 'Ноябрь 2026');
+    assert.equal(nov.label, 'План на месяц · на руки');
+    assert.equal(nov.summary, '194 328,68 ₽');
+    assert.equal(nov.meta, '15 смен, ночных 7 · 56 ч, оклад 196 170 ₽ до НДФЛ');
+    assert.equal(nov.workDays, 15);
+    assert.equal(nov.nightDays, 7);
+
+    // Настройки: сводка по окладу, НДФЛ и ночным сменам.
+    await page.click('#header-settings');
+    await wait(page, 300);
+    let settingsText = norm(await text(page, '#view-settings'));
+    assert.match(settingsText, /2\/2 \+ 2\/2 ночь · цикл 8 дней/);
+    assert.match(settingsText, /Оклад 150 900 ₽ × 1,3 = 196 170 ₽\/мес до НДФЛ/);
+    assert.match(settingsText, /13% · на руки ≈ 170 668 ₽\/мес \(без ночных\)/);
+    assert.match(settingsText, /2 ночные смены, затем 2 выходных · старт 20:00 · ночных 8 ч · \+40% за час \(22:00–06:00\)/);
+    assert.match(settingsText, /1 октября 2026, 08:00 · дневная/);
+    assert.match(settingsText, /Работает офлайн/);
+
+    // Редактирование: форма открывается в режиме «Оклад», НДФЛ можно отключить.
+    await page.click('[data-action="edit-settings"]');
+    await wait(page, 300);
+    assert.equal(await page.locator('[data-rate-mode].is-active').getAttribute('data-rate-mode'), 'salary');
+    assert.equal(await page.locator('#salary-input').inputValue(), '150900');
+    assert.equal(await page.locator('#coeff-input').inputValue(), '1,3');
+    assert.equal(await page.locator('#tax-toggle').isChecked(), true);
+    assert.equal(await page.locator('[data-preset].is-active').getAttribute('data-preset'), '2/2/2/2');
+    assert.equal(await page.locator('#night-start').inputValue(), '20:00');
+    assert.equal(await page.locator('#anchor-date').inputValue(), '2026-10-01');
+    assert.equal(await page.locator('#anchor-time').inputValue(), '08:00');
+
+    await page.click('.switch-row');
+    await wait(page, 160);
+    assert.equal(await page.locator('#tax-toggle').isChecked(), false);
+    assert.doesNotMatch(norm(await page.locator('#rate-hint').innerText()), /на руки/);
+    assert.match(norm(await page.locator('#rate-hint').innerText()), /196 170 ₽ в месяц до НДФЛ\. Норма октября 2026 — 176 ч/);
+
+    await page.click('#setup-save');
+    await wait(page, 300);
+    assert.equal(await page.locator('#setup').isHidden(), true);
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('smena.settings.v1')).taxEnabled), false);
+    settingsText = norm(await text(page, '#view-settings'));
+    assert.match(settingsText, /НДФЛ Не вычитается — суммы без НДФЛ/);
+
+    // Без НДФЛ суммы показываются до налога.
+    await page.evaluate(() => window.__setTime(2026, 10, 5, 23, 0, 0));
+    await page.click('.tab[data-tab="now"]');
+    await wait(page, 260);
+    const grossHome = await homeInfo(page);
+    assert.equal(grossHome.kicker, 'Начислено за смену');
+    assert.equal(grossHome.meta, 'из 15 827,35 ₽ за смену · ночная');
+    const grossHero = moneyNumber(grossHome.hero);
+    assert.ok(grossHero > 3505 && grossHero < 3520, `grossHero=${grossHero}`);
+    assert.ok(moneyNumber(grossHome.month) > 28026 && moneyNumber(grossHome.month) < 28040, `month=${grossHome.month}`);
+    assert.equal(norm(await text(page, '.stat-card:nth-child(2) .stat-sub')), 'октябрь');
+    assert.equal(grossHome.overflowX, 0);
+    assert.deepEqual(pageLogs, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test('оклад и ночные смены на экране 320 px: форма, главный экран и график без переполнения', async () => {
+  {
+    const { context, page, pageLogs } = await openPage({ parts: [2026, 10, 5, 23, 0, 0], width: 320, height: 568, settings: SALARY_SETTINGS });
+    try {
+      const home = await homeInfo(page);
+      assert.equal(home.overflowX, 0);
+      assert.ok(home.heroOverflow <= 1, `heroOverflow=${home.heroOverflow}`);
+      assert.equal(home.weekToday, 'ПН 5 20:00');
+
+      await page.click('.tab[data-tab="schedule"]');
+      await wait(page, 320);
+      const sched = await page.evaluate(() => {
+        const detail = document.querySelector('#day-detail');
+        return {
+          overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          detailOverflow: detail ? detail.scrollWidth - detail.clientWidth : 0,
+          breakdownOverflow: [...document.querySelectorAll('.breakdown-row, .detail-shift, .summary-meta')].map((el) => el.scrollWidth - el.clientWidth),
+          amountFont: parseFloat(getComputedStyle(document.querySelector('#detail-amount')).fontSize),
+          dayShiftColor: getComputedStyle(document.querySelector('.cal-day.is-night .cal-time')).color,
+          dayShiftColorDay: getComputedStyle(document.querySelector('.cal-day.is-work:not(.is-night) .cal-time')).color,
+        };
+      });
+      assert.equal(sched.overflowX, 0);
+      assert.ok(sched.detailOverflow <= 1, `detailOverflow=${sched.detailOverflow}`);
+      for (const overflow of sched.breakdownOverflow) assert.ok(overflow <= 1, `overflow=${overflow}`);
+      assert.equal(sched.amountFont, 20);
+      assert.notEqual(sched.dayShiftColor, sched.dayShiftColorDay);
+
+      await page.click('.tab[data-tab="settings"]');
+      await wait(page, 250);
+      await page.click('[data-action="edit-settings"]');
+      await wait(page, 300);
+      const setupInfo = await page.evaluate(() => {
+        const scroll = document.querySelector('#sheet-scroll');
+        const elements = [...document.querySelectorAll('#setup-form input:not(.switch-input), #setup-form .form-card, #setup-form .switch-row, #setup-form .time-field, #setup-form .coef-field, #setup-form .stepper-field')];
+        const rects = elements.map((el) => ({ label: el.id || el.className, left: el.getBoundingClientRect().left, right: el.getBoundingClientRect().right }));
+        return {
+          scrollOverflow: scroll.scrollWidth - scroll.clientWidth,
+          bad: rects.filter((r) => r.right > 320.5 || r.left < -0.5),
+          visibleField: elements.map((el) => el.id).filter(Boolean),
+        };
+      });
+      assert.equal(setupInfo.scrollOverflow, 0);
+      assert.deepEqual(setupInfo.bad, []);
+      assert.ok(setupInfo.visibleField.includes('salary-input'));
+      assert.ok(setupInfo.visibleField.includes('coeff-input'));
+      assert.ok(setupInfo.visibleField.includes('night-start'));
+
+      // Переключение на «За час» и обратно не ломает форму на узком экране.
+      await page.click('[data-rate-mode="hour"]');
+      await wait(page, 180);
+      assert.equal(await page.locator('#rate-block').isVisible(), true);
+      assert.equal(await page.locator('#salary-block').isHidden(), true);
+      assert.equal(await page.locator('#rate-input').inputValue(), '500');
+      await page.click('[data-rate-mode="salary"]');
+      await wait(page, 180);
+      assert.equal(await page.locator('#salary-block').isVisible(), true);
+      assert.equal(await page.locator('#rate-block').isHidden(), true);
+      assert.equal(await page.locator('#tax-toggle').isChecked(), true);
+
+      // Кнопка «+» у ночных смен и поле времени не выходят за экран.
+      await page.click('[data-step="nightDays"][data-delta="1"]');
+      await wait(page, 180);
+      assert.equal(await page.locator('#night-value').innerText(), '3');
+      const afterStep = await page.evaluate(() => {
+        const scroll = document.querySelector('#sheet-scroll');
+        return { scrollOverflow: scroll.scrollWidth - scroll.clientWidth };
+      });
+      assert.equal(afterStep.scrollOverflow, 0);
+      assert.deepEqual(pageLogs, []);
+    } finally {
+      await context.close();
+    }
+  }
+});
+
 test('PWA: манифест, service worker, кэш и работа без сети', async () => {
   const { context, page, pageLogs } = await openPage({
     settings: { ...BASE_SETTINGS, anchorDate: '2026-12-31' },
@@ -692,7 +1029,7 @@ test('PWA: манифест, service worker, кэш и работа без се�
       const requests = await cache.keys();
       return { keys, count: requests.length, urls: requests.map((request) => new URL(request.url).pathname) };
     });
-    assert.deepEqual(cached.keys, ['smena-v1.0.0']);
+    assert.deepEqual(cached.keys, ['smena-v1.1.0']);
     assert.equal(cached.count, 15);
     for (const asset of ['/', '/index.html', '/styles.css', '/app.js', '/calc.js', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/apple-touch-icon.png']) {
       assert.ok(cached.urls.includes(asset), `в кэше нет ${asset}`);
