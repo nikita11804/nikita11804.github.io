@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
+  <title>Смена — зарплата в реальном времени</title>
+  <meta name="description" content="Считает заработок в реальном времени по вашему сменному графику. Работает офлайн и даже когда приложение закрыто.">
+  <meta name="theme-color" content="#0A0F0C">
+  <meta name="color-scheme" content="dark">
+  <meta name="format-detection" content="telephone=no">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Смена">
+
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png">
+  <link rel="icon" type="image/svg+xml" href="./icons/mark.svg">
+  <link rel="icon" type="image/png" sizes="32x32" href="./icons/favicon-32.png">
+  <link rel="preload" href="./fonts/manrope-cyrillic.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="./fonts/manrope-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+
+<svg xmlns="http://www.w3.org/2000/svg" class="svg-sprite" aria-hidden="true" focusable="false">
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
+  <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15.5" rx="4"/><path d="M8 3v4M16 3v4M3.5 10h17"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h9.5M18.5 7H20M4 17h1.5M10.5 17H20"/><circle cx="16" cy="7" r="2.2"/><circle cx="8" cy="17" r="2.2"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="M14.5 6l-6 6 6 6"/></symbol>
+  <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="M9.5 6l6 6-6 6"/></symbol>
+  <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></symbol>
+  <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M4 20h4L18.5 9.5a2.12 2.12 0 0 0-3-3L5 17v3zM13.5 7.5l3 3"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6l7-3z"/><path d="M9 12l2.2 2.2L15 10.5"/></symbol>
+  <symbol id="i-share" viewBox="0 0 24 24"><path d="M12 15V4M8 7.5L12 4l4 3.5"/><path d="M6 11H5a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-6a2 2 0 0 0-2-2h-1"/></symbol>
+  <symbol id="i-coins" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M9 9.3c0-1.1 1.3-2 3-2s3 .9 3 2-1.3 1.8-3 2.2-3 1.2-3 2.3 1.3 2 3 2 3-.9 3-2M12 6v12"/></symbol>
+  <symbol id="i-repeat" viewBox="0 0 24 24"><path d="M4 11a7 7 0 0 1 12-4l2 2M20 5v4h-4M20 13a7 7 0 0 1-12 4l-2-2M4 19v-4h4"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V5h6v2M6.5 7l.8 12.2h9.4L17.5 7M10 11v5M14 11v5"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.2A8.4 8.4 0 0 1 9.8 4 8.5 8.5 0 1 0 20 14.2z"/></symbol>
+  <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="M6 9.5l6 6 6-6"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+</svg>
+
+<div class="app" id="app">
+  <div class="main" id="main" hidden>
+    <header class="topbar">
+      <div class="brand" aria-label="Смена">
+        <img class="brand-logo" src="./icons/mark.svg" alt="" width="36" height="36">
+        <span class="brand-name">смена</span>
+      </div>
+      <div class="topbar-right">
+        <span class="date-chip" id="header-date"></span>
+        <button class="icon-btn" id="header-settings" type="button" aria-label="Открыть настройки">
+          <svg class="icon" aria-hidden="true"><use href="#i-sliders"></use></svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="content">
+      <section class="view" id="view-now" aria-label="Текущий заработок"></section>
+      <section class="view" id="view-schedule" aria-label="График смен" hidden></section>
+      <section class="view" id="view-settings" aria-label="Настройки" hidden></section>
+    </main>
+
+    <nav class="tabbar" aria-label="Разделы приложения">
+      <button class="tab is-active" type="button" data-tab="now" aria-current="page">
+        <span class="tab-icon"><svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg></span>
+        <span class="tab-label">Сейчас</span>
+      </button>
+      <button class="tab" type="button" data-tab="schedule">
+        <span class="tab-icon"><svg class="icon" aria-hidden="true"><use href="#i-calendar"></use></svg></span>
+        <span class="tab-label">График</span>
+      </button>
+      <button class="tab" type="button" data-tab="settings">
+        <span class="tab-icon"><svg class="icon" aria-hidden="true"><use href="#i-sliders"></use></svg></span>
+        <span class="tab-label">Настройки</span>
+      </button>
+    </nav>
+  </div>
+</div>
+
+<div class="sheet-layer" id="setup" role="dialog" aria-modal="true" aria-labelledby="setup-title" hidden>
+  <div class="sheet">
+    <header class="sheet-head">
+      <div class="brand" aria-label="Смена">
+        <img class="brand-logo" src="./icons/mark.svg" alt="" width="34" height="34">
+        <span class="brand-name">смена</span>
+      </div>
+      <div class="sheet-head-right">
+        <span class="setup-time" id="setup-time">≈ 1 минута</span>
+        <button class="icon-btn" id="setup-close" type="button" aria-label="Закрыть настройки" hidden>
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </header>
+    <div class="sheet-scroll" id="sheet-scroll">
+      <div class="setup-intro">
+        <h1 id="setup-title"></h1>
+        <p id="setup-lead"></p>
+      </div>
+      <div id="setup-form"></div>
+    </div>
+    <footer class="sheet-foot">
+      <button class="primary-btn" id="setup-save" type="button">
+        <span id="setup-save-label">Начать считать</span>
+        <svg class="icon" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
+      </button>
+      <p class="sheet-foot-note" id="setup-foot-note">Данные останутся только на этом устройстве</p>
+    </footer>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<div class="modal-layer" id="confirm" hidden>
+  <div class="modal-backdrop" data-confirm="cancel"></div>
+  <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-text">
+    <div class="modal-icon">
+      <svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg>
+    </div>
+    <h2 id="confirm-title">Сбросить настройки?</h2>
+    <p id="confirm-text">График, ставка и дата старта будут удалены. Придётся настроить всё заново.</p>
+    <div class="modal-actions">
+      <button class="secondary-btn" type="button" id="confirm-cancel">Отмена</button>
+      <button class="danger-btn" type="button" id="confirm-ok">Сбросить</button>
+    </div>
+  </div>
+</div>
+
+</body>
+</html>
