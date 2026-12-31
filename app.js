@@ -1,6 +1,7 @@
 import {
   getShiftOnDay,
   getShiftPay,
+  getShiftTypeOnDay,
   getEarnedForShift,
   getEarnedPartsForShift,
   getEarnedToday,
@@ -8,6 +9,7 @@ import {
   getMonthlyBaseGross,
   getMonthNormHours,
   getNightHoursInInterval,
+  isHolidayDateStr,
   getNowState,
   getShiftStatus,
   getShiftProgress,
@@ -28,6 +30,7 @@ import {
   clamp,
   NDFL_RATE,
   NIGHT_RATE,
+  CREDITED_SHIFT_HOURS,
   COEFF_MIN,
   COEFF_MAX,
 } from './calc.js';
@@ -37,7 +40,7 @@ import {
    ========================================================================== */
 
 const STORAGE_KEY = 'smena.settings.v1';
-const APP_VERSION = '1.1.1';
+const APP_VERSION = '1.2.0';
 const TICK_MS = 100;
 
 const WORK_MIN = 1;
@@ -187,6 +190,11 @@ function formatTime(date) {
 function formatShiftRange(shift) {
   const nextDay = localDateStr(shift.end) !== shift.dateStr;
   return { text: `${formatTime(shift.start)} — ${formatTime(shift.end)}`, nextDay };
+}
+
+function doublePayTag(shift) {
+  if (!shift || !shift.doublePay) return '';
+  return shift.isHoliday ? 'праздник ×2' : 'переработка ×2';
 }
 
 function formatDuration(minutes) {
@@ -478,8 +486,12 @@ function renderNow(now = new Date()) {
   const heroTag = active
     ? `${activeRange.text}${activeRange.nextDay ? ' +1' : ''}`
     : rateShort(settings);
+  const activeMetaTags = [];
+  if (active && active.isNight) activeMetaTags.push('ночная');
+  const activeDouble = doublePayTag(active);
+  if (activeDouble) activeMetaTags.push(activeDouble);
   const heroMeta = active
-    ? `из <strong>${formatMoney(active.pay)}</strong> за смену${active.isNight ? ' · ночная' : ''}`
+    ? `из <strong>${formatMoney(active.pay)}</strong> за смену${activeMetaTags.length ? ` · ${activeMetaTags.join(' · ')}` : ''}`
     : next
       ? `Следующая смена — <strong>${getDayLabelFor(next.dateStr, now)}</strong>, ${formatTime(next.start)}`
       : 'Смены не запланированы';
@@ -502,7 +514,7 @@ function renderNow(now = new Date()) {
             <span class="date-tile-day">${partsFromDateStr(next.dateStr).day}</span>
           </div>
           <div class="next-info">
-            <span class="eyebrow">Следующая смена${next.isNight ? ' · ночная' : ''}</span>
+            <span class="eyebrow">Следующая смена${next.isNight ? ' · ночная' : ''}${doublePayTag(next) ? ` · ${doublePayTag(next)}` : ''}</span>
             <strong class="next-title">${WEEKDAYS_FULL[getWeekdayIndex(next.dateStr)]}, ${getDayLabelFor(next.dateStr, now)}</strong>
             <span class="next-meta">${nextRange.text}${nextRange.nextDay ? ' +1' : ''} · ${formatMoneyCompact(next.pay)}</span>
           </div>
@@ -521,10 +533,12 @@ function renderNow(now = new Date()) {
       const weekday = getWeekdayIndex(day.dateStr);
       const isToday = day.dayNumber === localDayNumber(now);
       const time = day.shift ? formatTime(day.shift.start) : '—';
-      const aria = `${WEEKDAYS_FULL[weekday]}, ${day.day} ${MONTHS_GEN[p.month - 1]}${day.shift ? `, ${day.shift.isNight ? 'ночная смена' : 'смена'} в ${time}` : ', выходной'}`;
+      const dayDoubleTag = doublePayTag(day.shift);
+      const aria = `${WEEKDAYS_FULL[weekday]}, ${day.day} ${MONTHS_GEN[p.month - 1]}${day.shift ? `, ${day.shift.isNight ? 'ночная смена' : 'смена'} в ${time}${dayDoubleTag ? `, ${dayDoubleTag}` : ''}` : ', выходной'}`;
       const dayClasses = ['week-day'];
       if (day.shift) dayClasses.push('is-work');
       if (day.shift && day.shift.isNight) dayClasses.push('is-night');
+      if (day.shift && day.shift.doublePay) dayClasses.push('is-double');
       if (isToday) dayClasses.push('is-today');
       return `
         <button class="${dayClasses.join(' ')}" type="button"
@@ -656,12 +670,54 @@ function ensureCalendar(now = new Date()) {
   cal = { year, month, selectedDay: chooseDefaultSelectedDay(year, month, now) };
 }
 
+function buildDayActionsHtml(dayNumber, dateStr, shift) {
+  const anchorDay = dayNumberFromDateStr(settings.anchorDate);
+  if (dayNumber < anchorDay) return '';
+  const cycleType = getShiftTypeOnDay(settings, dayNumber);
+  const override = settings.scheduleOverrides[dateStr];
+  const hasOverride = override !== undefined && override !== (cycleType || 'off');
+  const buttons = [];
+  if (shift) {
+    if (settings.rateMode === 'salary' && !shift.isHoliday) {
+      const marked = shift.isOvertime;
+      buttons.push(
+        `<button class="detail-action is-double${marked ? ' is-on' : ''}" type="button" data-action="toggle-overtime">${icon(marked ? 'i-close' : 'i-percent')}<span>${marked ? 'Убрать переработку' : 'Переработка ×2'}</span></button>`
+      );
+    }
+    buttons.push(`<button class="detail-action is-remove" type="button" data-action="remove-shift">${icon('i-trash')}<span>Удалить смену</span></button>`);
+  } else {
+    buttons.push(`<button class="detail-action is-add" type="button" data-action="add-shift" data-shift-type="day">${icon('i-plus')}<span>Добавить смену</span></button>`);
+    if (settings.nightDays > 0) {
+      buttons.push(`<button class="detail-action is-add" type="button" data-action="add-shift" data-shift-type="night">${icon('i-moon')}<span>Добавить ночную</span></button>`);
+    }
+  }
+  if (hasOverride) {
+    buttons.push('<button class="detail-action is-link" type="button" data-action="reset-shift">Вернуть по графику</button>');
+  }
+  const actionsHint = settings.rateMode === 'salary' && isHolidayDateStr(dateStr)
+    ? '<p class="detail-action-hint">Праздник по ст. 112 ТК: смена в этот день оплачивается ×2 сверх оклада.</p>'
+    : '';
+  return `<div class="detail-actions" aria-label="Редактирование графика">${buttons.join('')}</div>${actionsHint}`;
+}
+
+function detailEyebrow(status, shift) {
+  const doubleTag = doublePayTag(shift);
+  if (status === 'active') {
+    return `Сейчас${shift.isNight ? ' · ночная смена' : ''}${doubleTag ? ` · ${doubleTag}` : ''}`;
+  }
+  const parts = [doubleTag ? capitalize(doubleTag) : 'Смена'];
+  if (shift.isNight) parts.push('ночная');
+  if (shift.isManual) parts.push('вручную');
+  return parts.join(' · ');
+}
+
 function buildDayDetailHtml(dayNumber, dateStr, now) {
   const p = partsFromDateStr(dateStr);
   const weekday = WEEKDAYS_FULL[getWeekdayIndex(dateStr)];
   const dateTitle = `${weekday[0].toUpperCase()}${weekday.slice(1)}, ${p.day} ${MONTHS_GEN[p.month - 1]}`;
   const shift = getShiftOnDay(settings, dayNumber);
   const anchorDay = dayNumberFromDateStr(settings.anchorDate);
+  const holiday = isHolidayDateStr(dateStr);
 
   if (!shift) {
     if (dayNumber < anchorDay) {
@@ -687,10 +743,10 @@ function buildDayDetailHtml(dayNumber, dateStr, now) {
       ? `${nextAfter.isNight ? 'Ночная смена в' : 'В'} ${formatTime(nextAfter.start)} · ${formatShiftRange(nextAfter).text}${formatShiftRange(nextAfter).nextDay ? ' следующего дня' : ''} · ${formatMoneyCompact(nextAfter.pay)}`
       : 'Смены не запланированы';
     return `
-      <section class="day-detail card" id="day-detail" data-shift-status="none">
+      <section class="day-detail card${holiday && settings.rateMode === 'salary' ? ' is-holiday' : ''}" id="day-detail" data-shift-status="none">
         <div class="detail-top">
           <div>
-            <p class="detail-date-label">По графику</p>
+            <p class="detail-date-label">${holiday && settings.rateMode === 'salary' ? 'Праздник по ТК' : 'По графику'}</p>
             <h3>${dateTitle}</h3>
           </div>
           <span class="detail-pill is-rest">Выходной</span>
@@ -699,6 +755,7 @@ function buildDayDetailHtml(dayNumber, dateStr, now) {
           <div class="detail-rest-icon">${icon('i-calendar')}</div>
           <p><strong>${nextAfter ? `Следующая смена — ${getDayLabel(nextAfter.dateStr, nextYear)}` : 'Следующая смена не найдена'}</strong>${nextNote}</p>
         </div>
+        ${buildDayActionsHtml(dayNumber, dateStr, null)}
       </section>`;
   }
 
@@ -710,17 +767,14 @@ function buildDayDetailHtml(dayNumber, dateStr, now) {
   const fullParts = {
     baseGross: shift.basePayGross,
     nightGross: shift.nightPayGross,
+    extraGross: shift.extraPayGross,
     gross: shift.grossPay,
     tax: shift.grossPay - shift.pay,
     net: shift.pay,
   };
   const parts = status === 'active' ? getEarnedPartsForShift(shift, now) : fullParts;
   const value = parts.net;
-  const eyebrow = status === 'active'
-    ? `Сейчас${shift.isNight ? ' · ночная смена' : ''}`
-    : shift.isNight
-      ? 'Ночная смена'
-      : 'Смена';
+  const eyebrow = detailEyebrow(status, shift);
 
   let breakdown = '';
   const hasBreakdown = settings.rateMode === 'salary' || shift.taxRate > 0;
@@ -730,6 +784,9 @@ function buildDayDetailHtml(dayNumber, dateStr, now) {
       rows.push(`<div class="breakdown-row"><span>Оклад за смену</span><span id="detail-base">${formatMoney(parts.baseGross)}</span></div>`);
       if (shift.nightPayGross > 0) {
         rows.push(`<div class="breakdown-row"><span>Ночные ${formatHours(shift.nightHours)}</span><span id="detail-night">${formatMoney(parts.nightGross)}</span></div>`);
+      }
+      if (shift.extraPayGross > 0) {
+        rows.push(`<div class="breakdown-row is-extra"><span>${shift.isHoliday ? 'Праздник ×2' : 'Переработка ×2'}</span><span id="detail-extra">${formatMoney(parts.extraGross)}</span></div>`);
       }
     } else {
       rows.push(`<div class="breakdown-row"><span>Начислено до НДФЛ</span><span id="detail-gross">${formatMoney(parts.gross)}</span></div>`);
@@ -759,7 +816,7 @@ function buildDayDetailHtml(dayNumber, dateStr, now) {
   }
 
   return `
-    <section class="day-detail card${status === 'active' ? ' is-active' : ''}${shift.isNight ? ' is-night' : ''}" id="day-detail" data-shift-status="${status}">
+    <section class="day-detail card${status === 'active' ? ' is-active' : ''}${shift.isNight ? ' is-night' : ''}${shift.doublePay ? ' is-double' : ''}" id="day-detail" data-shift-status="${status}">
       <div class="detail-top">
         <div>
           <p class="detail-date-label">${eyebrow}</p>
@@ -780,6 +837,7 @@ function buildDayDetailHtml(dayNumber, dateStr, now) {
       </div>
       ${breakdown}
       ${extra}
+      ${buildDayActionsHtml(dayNumber, dateStr, shift)}
     </section>`;
 }
 
@@ -827,16 +885,20 @@ function renderSchedule(now = new Date()) {
     const dateStr = dateStrFromParts(year, month + 1, day);
     const shift = getShiftOnDay(settings, dayNumber);
     const status = shift ? getShiftStatus(shift, now) : null;
+    const holiday = isHolidayDateStr(dateStr);
     const isToday = isCurrentMonth && day === now.getDate();
     const isSelected = day === selectedDay;
     const classes = ['cal-day'];
     if (shift) classes.push('is-work');
     if (shift && shift.isNight) classes.push('is-night');
+    if (shift && shift.doublePay) classes.push('is-double');
+    if (holiday) classes.push('is-holiday');
     if (isToday) classes.push('is-today');
     if (isSelected) classes.push('is-selected');
     if (status === 'active') classes.push('is-live');
     const range = shift ? formatShiftRange(shift) : null;
-    const aria = `${WEEKDAYS_FULL[getWeekdayIndex(dateStr)]}, ${day} ${MONTHS_GEN[month]}${shift ? `, ${shift.isNight ? 'ночная смена' : 'смена'} ${range.text}${range.nextDay ? ' следующего дня' : ''}` : ', выходной'}${status === 'active' ? ', идёт сейчас' : ''}`;
+    const doubleTag = doublePayTag(shift);
+    const aria = `${WEEKDAYS_FULL[getWeekdayIndex(dateStr)]}, ${day} ${MONTHS_GEN[month]}${shift ? `, ${shift.isNight ? 'ночная ' : ''}смена ${range.text}${range.nextDay ? ' следующего дня' : ''}${doubleTag ? `, ${doubleTag}` : ''}${shift.isManual ? ', смена добавлена вручную' : ''}` : holiday ? ', праздничный день, выходной' : ', выходной'}${status === 'active' ? ', идёт сейчас' : ''}`;
     cells.push(`
       <button class="${classes.join(' ')}" type="button" data-day="${day}" aria-label="${aria}" aria-pressed="${isSelected}">
         <span class="cal-num">${day}</span>
@@ -913,6 +975,7 @@ function updateScheduleLive(now = new Date()) {
   if (document.getElementById('detail-base')) setText('detail-base', formatMoney(parts.baseGross));
   if (document.getElementById('detail-night')) setText('detail-night', formatMoney(parts.nightGross));
   if (document.getElementById('detail-gross')) setText('detail-gross', formatMoney(parts.gross));
+  if (document.getElementById('detail-extra')) setText('detail-extra', formatMoney(parts.extraGross));
   if (document.getElementById('detail-tax')) setText('detail-tax', `−${formatMoney(parts.tax)}`);
   const fill = document.getElementById('detail-progress');
   if (fill) fill.style.width = `${(getShiftProgress(shift, now) * 100).toFixed(3)}%`;
@@ -952,6 +1015,78 @@ function openScheduleAt(dateStr) {
   if (!p) return;
   cal = { year: p.year, month: p.month - 1, selectedDay: p.day };
   switchTab('schedule');
+}
+
+/* ==========================================================================
+   Ручное редактирование графика: удаление, добавление смен и переработки
+   ========================================================================== */
+
+function selectedDayContext() {
+  if (!cal) return null;
+  const dateStr = dateStrFromParts(cal.year, cal.month + 1, cal.selectedDay);
+  return { dateStr, dayNumber: dayNumberFromDateStr(dateStr) };
+}
+
+function applyScheduleSettings(patch, toastMessage) {
+  const now = new Date();
+  settings = normalizeSettings({ ...settings, ...patch });
+  const persisted = persistSettings(settings);
+  lastScheduleSig = '';
+  cal = { ...cal };
+  refreshSchedule(now);
+  showToast(persisted ? toastMessage : 'Не удалось сохранить изменения на устройстве');
+}
+
+function toggleSelectedOvertime() {
+  const ctx = selectedDayContext();
+  if (!ctx || !settings || settings.rateMode !== 'salary') return;
+  const shift = getShiftOnDay(settings, ctx.dayNumber);
+  if (!shift || shift.isHoliday) return;
+  const next = new Set(settings.overtimeDates);
+  const added = !next.has(ctx.dateStr);
+  if (added) next.add(ctx.dateStr);
+  else next.delete(ctx.dateStr);
+  applyScheduleSettings(
+    { overtimeDates: [...next] },
+    added ? 'Переработка отмечена: оплата ×2' : 'Отметка переработки убрана'
+  );
+}
+
+function removeSelectedShift() {
+  const ctx = selectedDayContext();
+  if (!ctx || !settings) return;
+  const cycleType = getShiftTypeOnDay(settings, ctx.dayNumber);
+  const overrides = { ...settings.scheduleOverrides };
+  if (cycleType) overrides[ctx.dateStr] = 'off';
+  else delete overrides[ctx.dateStr];
+  const overtimeDates = settings.overtimeDates.filter((date) => date !== ctx.dateStr);
+  applyScheduleSettings({ scheduleOverrides: overrides, overtimeDates }, 'Смена удалена');
+}
+
+function addSelectedShift(shiftType) {
+  const ctx = selectedDayContext();
+  if (!ctx || !settings) return;
+  const type = shiftType === 'night' ? 'night' : 'day';
+  const cycleType = getShiftTypeOnDay(settings, ctx.dayNumber);
+  const overrides = { ...settings.scheduleOverrides };
+  if (cycleType === type) delete overrides[ctx.dateStr];
+  else overrides[ctx.dateStr] = type;
+  applyScheduleSettings(
+    { scheduleOverrides: overrides },
+    type === 'night' ? 'Добавлена ночная смена' : 'Смена добавлена'
+  );
+}
+
+function resetSelectedShift() {
+  const ctx = selectedDayContext();
+  if (!ctx || !settings) return;
+  const overrides = { ...settings.scheduleOverrides };
+  delete overrides[ctx.dateStr];
+  const cycleType = getShiftTypeOnDay(settings, ctx.dayNumber);
+  const overtimeDates = cycleType
+    ? settings.overtimeDates
+    : settings.overtimeDates.filter((date) => date !== ctx.dateStr);
+  applyScheduleSettings({ scheduleOverrides: overrides, overtimeDates }, 'График возвращён к циклу');
 }
 
 /* ==========================================================================
@@ -1058,6 +1193,8 @@ function defaultDraft() {
     shiftStart: '09:00',
     nightStart: '20:00',
     anchorDate: localDateStr(new Date()),
+    overtimeDates: [],
+    scheduleOverrides: {},
   };
 }
 
@@ -1077,6 +1214,8 @@ function draftFromSettings(source) {
     shiftStart: source.shiftStart,
     nightStart: source.nightStart,
     anchorDate: source.anchorDate,
+    overtimeDates: [...source.overtimeDates],
+    scheduleOverrides: { ...source.scheduleOverrides },
   };
 }
 
@@ -1222,6 +1361,7 @@ function renderSetupForm() {
           <span class="unit">минут</span>
         </label>
       </div>
+      <p class="field-hint" id="holiday-hint"></p>
     </section>
 
     <section class="form-card">
@@ -1259,6 +1399,7 @@ function cacheSetupEls() {
     salaryBlock: byId('salary-block'),
     rateBlock: byId('rate-block'),
     rateHint: byId('rate-hint'),
+    holidayHint: byId('holiday-hint'),
     cycleHint: byId('cycle-hint'),
     anchorHint: byId('anchor-hint'),
     durHours: byId('dur-hours'),
@@ -1411,6 +1552,12 @@ function updateSetupHints() {
     }
   }
   setupEls.cycleHint.textContent = cycleText;
+
+  if (draft.rateMode === 'salary') {
+    setupEls.holidayHint.textContent = `Праздники по ст. 112 ТК и переработки, отмеченные в графике, оплачиваются сверх оклада: ×2 за ${String(CREDITED_SHIFT_HOURS).replace('.', ',')} ч по часовой ставке месяца. Смены можно удалять и добавлять вручную в разделе «График».`;
+  } else {
+    setupEls.holidayHint.textContent = 'Праздничные доплаты ×2 и ночные действуют в режиме «Оклад». Смены можно удалять и добавлять вручную в разделе «График».';
+  }
 
   if (draft.anchorDate && partsFromDateStr(draft.anchorDate) && parseTimeStr(draft.shiftStart)) {
     const firstWord = draft.nightDays > 0 ? 'первая дневная смена' : 'первая смена';
@@ -1686,6 +1833,8 @@ function commitSetup() {
     shiftStart: draft.shiftStart,
     nightStart: draft.nightStart,
     anchorDate: draft.anchorDate,
+    overtimeDates: [...draft.overtimeDates],
+    scheduleOverrides: { ...draft.scheduleOverrides },
   };
 
   const error = validateSettings(candidate);
@@ -1867,6 +2016,26 @@ function bindEvents() {
   });
 
   dom.viewSchedule.addEventListener('click', (event) => {
+    const actionButton = event.target.closest('[data-action]');
+    if (actionButton) {
+      const action = actionButton.dataset.action;
+      if (action === 'toggle-overtime') {
+        toggleSelectedOvertime();
+        return;
+      }
+      if (action === 'remove-shift') {
+        removeSelectedShift();
+        return;
+      }
+      if (action === 'add-shift') {
+        addSelectedShift(actionButton.dataset.shiftType);
+        return;
+      }
+      if (action === 'reset-shift') {
+        resetSelectedShift();
+        return;
+      }
+    }
     const navButton = event.target.closest('[data-month-delta]');
     if (navButton) {
       shiftCalendarMonth(Number(navButton.dataset.monthDelta));

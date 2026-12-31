@@ -45,6 +45,10 @@
   --accent-soft: rgba(200, 245, 96, 0.11);
   --accent-line: rgba(200, 245, 96, 0.26);
   --warm: #FFC26E;
+  --double: #B7A6FF;
+  --double-2: #DBD2FF;
+  --double-soft: rgba(183, 166, 255, 0.09);
+  --double-line: rgba(183, 166, 255, 0.26);
   --danger: #FF8377;
   --danger-soft: rgba(255, 131, 119, 0.1);
   --font: 'Manrope', -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', sans-serif;
@@ -859,6 +863,15 @@ h1, h2, h3, p {
   color: var(--warm);
 }
 
+.week-day.is-double {
+  border-color: var(--double-line);
+  background: var(--double-soft);
+}
+
+.week-day.is-double .week-time {
+  color: var(--double-2);
+}
+
 .week-day.is-today {
   border-color: rgba(200, 245, 96, 0.48);
   background: rgba(200, 245, 96, 0.115);
@@ -1225,6 +1238,19 @@ h1, h2, h3, p {
   color: var(--warm);
 }
 
+.cal-day.is-double {
+  border-color: var(--double-line);
+  background: var(--double-soft);
+}
+
+.cal-day.is-double .cal-time {
+  color: var(--double-2);
+}
+
+.cal-day.is-holiday:not(.is-selected) .cal-num {
+  color: #FFCF8A;
+}
+
 .cal-day.is-today:not(.is-selected) {
   border-color: rgba(200, 245, 96, 0.55);
   background: rgba(200, 245, 96, 0.12);
@@ -1272,6 +1298,14 @@ h1, h2, h3, p {
 
 .day-detail.is-night {
   border-color: rgba(255, 194, 110, 0.16);
+}
+
+.day-detail.is-holiday:not(.is-active) {
+  border-color: rgba(255, 194, 110, 0.2);
+}
+
+.day-detail.is-double {
+  border-color: var(--double-line);
 }
 
 .day-detail.is-active {
@@ -1448,6 +1482,10 @@ h1, h2, h3, p {
   color: #FFB0A6;
 }
 
+.breakdown-row.is-extra span:last-child {
+  color: var(--double-2);
+}
+
 .breakdown-note {
   margin: 2px 0 0;
   color: var(--muted-2);
@@ -1489,6 +1527,88 @@ h1, h2, h3, p {
 .detail-note strong {
   color: #D7E1D9;
   font-weight: 700;
+}
+
+.detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.detail-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-height: 40px;
+  padding: 7px 11px;
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  background: rgba(255, 255, 255, 0.04);
+  color: #D7E1D9;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.25;
+  text-align: center;
+  transition: transform 0.12s ease, background 0.15s ease, border-color 0.15s ease;
+}
+
+.detail-action .icon {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  stroke-width: 2;
+}
+
+.detail-action span {
+  min-width: 0;
+}
+
+.detail-action:active {
+  transform: scale(0.97);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.detail-action.is-add {
+  border-color: rgba(200, 245, 96, 0.22);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.detail-action.is-double {
+  border-color: var(--double-line);
+  background: var(--double-soft);
+  color: var(--double-2);
+}
+
+.detail-action.is-double.is-on {
+  background: rgba(183, 166, 255, 0.16);
+  color: #EFEAFF;
+}
+
+.detail-action.is-remove {
+  border-color: rgba(255, 131, 119, 0.16);
+  background: rgba(255, 131, 119, 0.055);
+  color: #FFB0A6;
+}
+
+.detail-action.is-link {
+  flex-basis: 100%;
+  min-height: 34px;
+  padding: 4px 10px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+  font-weight: 650;
+}
+
+.detail-action-hint {
+  margin: 8px 2px 0;
+  color: var(--muted-2);
+  font-size: 11px;
+  line-height: 1.4;
 }
 
 .detail-rest {

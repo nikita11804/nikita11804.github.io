@@ -23,6 +23,11 @@ import {
   getNightHourlyRate,
   getNightPremiumGross,
   getNightHoursInInterval,
+  getDoublePayExtraGross,
+  isHolidayDateStr,
+  isHolidayDayNumber,
+  normalizeOvertimeDates,
+  normalizeScheduleOverrides,
   getMonthlyBaseGross,
   applyTax,
   dayNumberFromDateStr,
@@ -34,6 +39,7 @@ import {
   localDateTime,
   NDFL_RATE,
   NIGHT_RATE,
+  CREDITED_SHIFT_HOURS,
 } from '../calc.js';
 
 const closeTo = (actual, expected, epsilon = 1e-6) => {
@@ -122,13 +128,17 @@ test('цикл 2/2/2/2: 2 дневные, 2 выходных, 2 ночные, 2 
   assert.equal(dayShift.nightHours, 0);
   assert.equal(dayShift.nightPayGross, 0);
 
-  const nightShift = getShiftOnDay(pattern, anchor + 4);
+  // Ночная смена 12 января 2027 (не праздник): 20:00–08:00, 8 ночных часов.
+  const nightShift = getShiftOnDay(pattern, anchor + 12);
   assert.equal(nightShift.isNight, true);
-  assert.equal(localDateStr(nightShift.start), '2027-01-04');
+  assert.equal(localDateStr(nightShift.start), '2027-01-12');
   assert.equal(nightShift.start.getHours(), 20);
   assert.equal(nightShift.end.getHours(), 8);
-  assert.equal(localDateStr(nightShift.end), '2027-01-05');
+  assert.equal(localDateStr(nightShift.end), '2027-01-13');
   closeTo(nightShift.nightHours, 8);
+  assert.equal(nightShift.isHoliday, false);
+  assert.equal(nightShift.doublePay, false);
+  assert.equal(nightShift.extraPayGross, 0);
 
   // Ночная доплата: 40% часовой ставки января 2027 (15 рабочих дней = 120 ч).
   const hourlyJan = 150_900 / 120;
@@ -353,7 +363,14 @@ test('норма часов по производственному календ
   assert.equal(getMonthNormHours(2026, 6), 184); // июль 2026: 23 рабочих дня
   assert.equal(getMonthNormHours(2026, 0), 120); // январь 2026: 15 рабочих дней
   assert.equal(getMonthNormHours(2026, 1), 152); // февраль 2026: 19 рабочих дней
+  assert.equal(getMonthNormHours(2026, 3), 175); // апрель 2026: 22 рабочих дня, 1 сокращённый
+  assert.equal(getMonthNormHours(2026, 5), 167); // июнь 2026: 21 рабочий день, 1 сокращённый
+  assert.equal(getMonthNormHours(2026, 10), 159); // ноябрь 2026: 20 рабочих дней, 1 сокращённый
   assert.equal(getMonthNormHours(2027, 0), 120); // январь 2027: 15 рабочих дней
+  assert.equal(getMonthNormHours(2027, 1), 151); // февраль 2027: 19 рабочих дней, 1 сокращённый
+  assert.equal(getMonthNormHours(2027, 4), 152); // май 2027: 19 рабочих дней
+  assert.equal(getMonthNormHours(2027, 11), 176); // декабрь 2027: 22 рабочих дня
+  assert.equal(getMonthNormHours(2025, 2), 167); // март 2025: 21 рабочий день, 1 сокращённый
   assert.equal(getMonthNormHours(2030, 0), 184); // вне таблицы: будни января 2030 (23) × 8
 });
 
@@ -374,6 +391,220 @@ test('расчётные листы: ночная доплата 40% часов�
   assert.equal(Math.round(applyTax(baseSalary, 190_768)), 165_968);
   closeTo(applyTax(baseSalary, 191_197), 191_197 * 0.87);
   assert.equal(Math.round(applyTax(baseSalary, 191_197)), 166_341);
+});
+
+test('праздничные дни по ст. 112 ТК РФ: только фиксированные даты, без переносов', () => {
+  const holidays = [
+    '2026-01-01', '2026-01-07', '2026-01-08', '2026-02-23', '2026-03-08', '2026-05-01',
+    '2026-05-09', '2026-06-12', '2026-11-04', '2027-01-01', '2027-01-08', '2027-02-23',
+    '2027-03-08', '2027-05-01', '2027-05-09', '2027-06-12', '2027-11-04',
+  ];
+  for (const date of holidays) assert.equal(isHolidayDateStr(date), true, date);
+  // Перенесённые выходные и предпраздничные дни праздниками по ст. 112 не являются.
+  const notHolidays = [
+    '2026-01-09', '2026-02-22', '2026-03-09', '2026-05-10', '2026-06-11', '2026-11-03',
+    '2027-01-09', '2027-02-22', '2027-05-03', '2027-05-10', '2027-06-14', '2027-11-05', '2027-12-31',
+  ];
+  for (const date of notHolidays) assert.equal(isHolidayDateStr(date), false, date);
+  assert.equal(isHolidayDayNumber(dayNumberFromDateStr('2027-01-01')), true);
+  assert.equal(isHolidayDayNumber(dayNumberFromDateStr('2027-01-09')), false);
+  assert.equal(isHolidayDateStr('2027-02-30'), false);
+  assert.equal(isHolidayDateStr('bad'), false);
+});
+
+test('праздник по ТК: смена оплачивается ×2 за 11,25 ч сверх оклада', () => {
+  const settings = { ...baseSalary, anchorDate: '2026-06-12', shiftStart: '08:00', workDays: 2, restDays: 2 };
+  // Июнь 2026: норма 167 ч, по фазе цикла 2/2 в месяце 15 смен.
+  assert.equal(countShiftsInMonth(settings, 2026, 5), 15);
+  const base = 150_900 / 15;
+  const extra = 2 * CREDITED_SHIFT_HOURS * (150_900 / 167);
+  const holiday = getShiftOnDay(settings, dayNumberFromDateStr('2026-06-12'));
+  assert.equal(holiday.isHoliday, true);
+  assert.equal(holiday.doublePay, true);
+  assert.equal(holiday.isOvertime, false);
+  assert.equal(holiday.isManual, false);
+  closeTo(holiday.basePayGross, base);
+  closeTo(holiday.extraPayGross, extra);
+  closeTo(holiday.extraPayGross, 20_330.838_323, 0.001);
+  closeTo(holiday.grossPay, base + extra);
+  closeTo(holiday.pay, (base + extra) * 0.87);
+  closeTo(getDoublePayExtraGross(settings, 2026, 5), holiday.extraPayGross);
+
+  // Соседняя смена 13 июня — обычная, без доплаты.
+  const usual = getShiftOnDay(settings, dayNumberFromDateStr('2026-06-13'));
+  assert.equal(usual.isHoliday, false);
+  assert.equal(usual.extraPayGross, 0);
+  closeTo(usual.pay, base * 0.87);
+
+  // Праздник в выходной по графику сам по себе смену не создаёт.
+  const restOnHoliday = getShiftOnDay({ ...settings, anchorDate: '2026-06-10' }, dayNumberFromDateStr('2026-06-12'));
+  assert.equal(restOnHoliday, null);
+
+  // В режимах «За смену» и «За час» праздничная доплата не применяется.
+  const shiftMode = getShiftOnDay(
+    { ...baseShift, anchorDate: '2026-06-12', shiftStart: '08:00', workDays: 2, restDays: 2 },
+    dayNumberFromDateStr('2026-06-12')
+  );
+  assert.equal(shiftMode.isHoliday, false);
+  assert.equal(shiftMode.extraPayGross, 0);
+  assert.equal(shiftMode.pay, 6000);
+  const hourMode = getShiftOnDay(
+    { ...baseShift, rateMode: 'hour', rate: 500, anchorDate: '2026-06-12', shiftStart: '08:00', workDays: 2, restDays: 2 },
+    dayNumberFromDateStr('2026-06-12')
+  );
+  assert.equal(hourMode.extraPayGross, 0);
+  assert.equal(hourMode.pay, 6000);
+
+  // Праздничная доплата входит в «сегодня» и «за месяц» и растёт пропорционально времени смены.
+  const mid = local(2026, 6, 12, 14, 0);
+  const parts = getEarnedPartsForShift(holiday, mid);
+  closeTo(parts.baseGross, base / 2);
+  closeTo(parts.extraGross, extra / 2);
+  closeTo(parts.gross, (base + extra) / 2);
+  closeTo(parts.net, ((base + extra) / 2) * 0.87);
+  closeTo(getEarnedForShift(holiday, mid), ((base + extra) / 2) * 0.87);
+  closeTo(getEarnedToday(settings, mid), ((base + extra) / 2) * 0.87);
+  const stats = getMonthStats(settings, 2026, 5, mid);
+  closeTo(stats.earned, ((base + extra) / 2) * 0.87);
+  // В июне после старта 12-го числа по графику остаётся 10 смен, а оклад делится на 15 смен фазы месяца.
+  closeTo(stats.grossPlanned, base * 10 + extra);
+  closeTo(stats.grossEarned, (base + extra) / 2);
+  assert.equal(stats.shiftCount, 10);
+});
+
+test('переработка ×2 и ручные правки графика: удаление, добавление, возврат', () => {
+  const base = { ...baseSalary, anchorDate: '2026-12-31', shiftStart: '07:00', workDays: 2, restDays: 2 };
+  const mark = (dates, extra = {}) => ({ ...base, overtimeDates: dates, ...extra });
+  const janExtra = 2 * 11.25 * (150_900 / 120); // норма января 2027 — 120 ч
+  closeTo(janExtra, 28_293.75);
+  const decExtra = 2 * 11.25 * (150_900 / 176); // норма декабря 2026 — 176 ч
+  closeTo(decExtra, 19_291.193_182, 0.001);
+  assert.equal(Math.round(decExtra), 19_291); // как в расчётном листе за октябрь
+
+  // 31 декабря 2026 — плановая дневная смена; отмечаем её переработкой.
+  const dec31 = getShiftOnDay(mark(['2026-12-31']), dayNumberFromDateStr('2026-12-31'));
+  assert.equal(dec31.isOvertime, true);
+  assert.equal(dec31.doublePay, true);
+  assert.equal(dec31.isHoliday, false);
+  const decBase = 150_900 / 15;
+  closeTo(decBase, 10_060);
+  closeTo(dec31.basePayGross, decBase);
+  closeTo(dec31.extraPayGross, decExtra);
+  closeTo(dec31.grossPay, decBase + decExtra);
+  closeTo(dec31.pay, (decBase + decExtra) * 0.87);
+
+  // Без отметки та же смена считается обычной.
+  const plain = getShiftOnDay(base, dayNumberFromDateStr('2026-12-31'));
+  assert.equal(plain.isOvertime, false);
+  assert.equal(plain.extraPayGross, 0);
+  closeTo(plain.pay, decBase * 0.87);
+
+  // Добавляем смену в выходной 10 января 2027 (воскресенье, не праздник): в январе становится 16 смен.
+  const restDay = dayNumberFromDateStr('2027-01-10');
+  const addedSettings = { ...base, scheduleOverrides: { '2027-01-10': 'day' } };
+  const added = getShiftOnDay(addedSettings, restDay);
+  assert.ok(added);
+  assert.equal(added.type, 'day');
+  assert.equal(added.isNight, false);
+  assert.equal(added.isHoliday, false);
+  assert.equal(added.isManual, true);
+  assert.equal(added.start.getHours(), 7);
+  assert.equal(added.end.getHours(), 19);
+  assert.equal(countShiftsInMonth(addedSettings, 2027, 0), 16);
+  const janBase16 = 150_900 / 16;
+  closeTo(added.basePayGross, janBase16);
+  closeTo(added.pay, janBase16 * 0.87);
+  // В обычном январе 15 смен, и базовая доля каждой — 1/15 оклада.
+  assert.equal(countShiftsInMonth(base, 2027, 0), 15);
+  assert.equal(getShiftOnDay(base, restDay), null);
+
+  // Добавленную смену можно отметить переработкой: окладная доля + ×2 сверх оклада.
+  const addedOvertimeSettings = { ...addedSettings, overtimeDates: ['2027-01-10'] };
+  const addedOvertime = getShiftOnDay(addedOvertimeSettings, restDay);
+  assert.equal(addedOvertime.isOvertime, true);
+  assert.equal(addedOvertime.extraPayGross, janExtra);
+  closeTo(addedOvertime.grossPay, janBase16 + janExtra);
+  closeTo(addedOvertime.pay, (janBase16 + janExtra) * 0.87);
+  const halfNow = local(2027, 1, 10, 13, 0);
+  const half = getEarnedPartsForShift(addedOvertime, halfNow);
+  closeTo(half.baseGross, janBase16 / 2);
+  closeTo(half.extraGross, janExtra / 2);
+  closeTo(half.gross, (janBase16 + janExtra) / 2);
+  closeTo(half.net, ((janBase16 + janExtra) / 2) * 0.87);
+  closeTo(getEarnedToday(addedOvertimeSettings, halfNow), ((janBase16 + janExtra) / 2) * 0.87);
+
+  // Ночная смена, добавленная в выходной, получает ночную доплату.
+  const addedNight = getShiftOnDay({ ...base, scheduleOverrides: { '2027-01-10': 'night' } }, restDay);
+  assert.equal(addedNight.type, 'night');
+  assert.equal(addedNight.isNight, true);
+  assert.equal(addedNight.start.getHours(), 20);
+  closeTo(addedNight.nightHours, 8);
+  closeTo(addedNight.nightPayGross, 8 * (150_900 / 120) * 0.4);
+  closeTo(addedNight.basePayGross, janBase16);
+  closeTo(addedNight.pay, (janBase16 + 8 * (150_900 / 120) * 0.4) * 0.87);
+
+  // Удаление плановой смены: 30 декабря в декабрьском графике 2/2 (старт 1 декабря) — выходной.
+  const decFull = { ...base, anchorDate: '2026-12-01' };
+  assert.equal(countShiftsInMonth(decFull, 2026, 11), 16);
+  const decWithout30 = { ...decFull, scheduleOverrides: { '2026-12-30': 'off' } };
+  assert.equal(getShiftOnDay(decWithout30, dayNumberFromDateStr('2026-12-30')), null);
+  assert.equal(countShiftsInMonth(decWithout30, 2026, 11), 15);
+  const decStats = getMonthStats(decWithout30, 2026, 11, local(2027, 1, 1, 0, 0));
+  assert.equal(decStats.shiftCount, 15);
+  closeTo(decStats.grossPlanned, 150_900); // оклад распределён по 15 оставшимся сменам
+  const dec29 = getShiftOnDay(decWithout30, dayNumberFromDateStr('2026-12-29'));
+  closeTo(dec29.basePayGross, 150_900 / 15);
+  // Возврат по графику: убираем правку — смена 30 декабря снова на месте.
+  assert.ok(getShiftOnDay({ ...decWithout30, scheduleOverrides: {} }, dayNumberFromDateStr('2026-12-30')));
+  // Отметка переработки на удалённой смене ничего не создаёт.
+  assert.equal(getShiftOnDay({ ...decWithout30, overtimeDates: ['2026-12-30'] }, dayNumberFromDateStr('2026-12-30')), null);
+
+  // Праздник + добавленная смена: 2 января 2027 — праздник по ТК; смена оплачивается ×2.
+  const jan2 = getShiftOnDay({ ...base, scheduleOverrides: { '2027-01-02': 'day' } }, dayNumberFromDateStr('2027-01-02'));
+  assert.equal(jan2.isHoliday, true);
+  assert.equal(jan2.doublePay, true);
+  assert.equal(jan2.isManual, true);
+  assert.equal(jan2.extraPayGross, janExtra);
+  closeTo(jan2.basePayGross, janBase16);
+
+  // 1 января 2027 — праздник; отметка переработки не удваивает доплату второй раз.
+  const jan1 = getShiftOnDay(mark(['2027-01-01']), dayNumberFromDateStr('2027-01-01'));
+  assert.equal(jan1.isHoliday, true);
+  assert.equal(jan1.isOvertime, true);
+  assert.equal(jan1.extraPayGross, janExtra);
+
+  // Январь 2027: 15 плановых смен + 1 добавленная; праздничные смены 1, 4, 5 и 8 января.
+  // Добавленная 10 января смена отмечена переработкой: 4 праздника + 1 переработка.
+  const janSettings = { ...base, scheduleOverrides: { '2027-01-10': 'day' }, overtimeDates: ['2027-01-10'] };
+  const janStats = getMonthStats(janSettings, 2027, 0, local(2027, 2, 1, 0, 0));
+  assert.equal(janStats.shiftCount, 16);
+  closeTo(janStats.grossPlanned, 150_900 + 5 * janExtra);
+  closeTo(janStats.planned, (150_900 + 5 * janExtra) * 0.87);
+  closeTo(janStats.grossEarned, 150_900 + 5 * janExtra);
+
+  // Следующая смена учитывает добавленную смену в выходной.
+  const beforeExtra = local(2027, 1, 9, 20, 0);
+  const nextPlain = getNextShift(base, beforeExtra);
+  assert.equal(localDateStr(nextPlain.start), '2027-01-12');
+  const nextWithAdded = getNextShift(addedSettings, beforeExtra);
+  assert.equal(localDateStr(nextWithAdded.start), '2027-01-10');
+  assert.equal(nextWithAdded.start.getHours(), 7);
+
+  // Правки до старта графика игнорируются.
+  assert.equal(
+    getShiftOnDay({ ...base, scheduleOverrides: { '2026-12-30': 'day' }, overtimeDates: ['2026-12-30'] }, dayNumberFromDateStr('2026-12-30')),
+    null
+  );
+
+  // Отмеченная ночная смена получает и ночную доплату, и ×2.
+  const nightBase = { ...baseSalary, anchorDate: '2026-12-31', shiftStart: '07:00', workDays: 2, restDays: 2, nightDays: 2, nightRestDays: 2 };
+  const markedNight = getShiftOnDay({ ...nightBase, overtimeDates: ['2027-01-12'] }, dayNumberFromDateStr('2027-01-12'));
+  assert.equal(markedNight.isNight, true);
+  assert.equal(markedNight.isOvertime, true);
+  closeTo(markedNight.nightHours, 8);
+  closeTo(markedNight.nightPayGross, 8 * (150_900 / 120) * 0.4);
+  closeTo(markedNight.extraPayGross, janExtra);
+  closeTo(markedNight.grossPay, 150_900 / 15 + 8 * (150_900 / 120) * 0.4 + janExtra);
 });
 
 test('районный коэффициент умножает оклад и ночную доплату', () => {
@@ -472,10 +703,17 @@ test('первый неполный месяц: одна смена не пол�
   closeTo(dec.earned, expectedNet);
   closeTo(getEarnedForShift(dec31, now), expectedNet);
 
-  // Смена 1 января 2027 стоит столько же: в январе тоже 15 смен по циклу.
+  // Смена 1 января 2027 стоит столько же окладом, но 1 января — праздник по ст. 112 ТК,
+  // поэтому сверх оклада начисляется доплата ×2 за 11,25 ч по ставке января (норма 120 ч).
   const jan1 = getNextShift(settings, now);
   assert.equal(localDateStr(jan1.start), '2027-01-01');
-  closeTo(jan1.pay, 8_752.2);
+  assert.equal(jan1.isHoliday, true);
+  assert.equal(jan1.doublePay, true);
+  closeTo(jan1.basePayGross, 150_900 / 15);
+  closeTo(jan1.extraPayGross, 2 * 11.25 * (150_900 / 120));
+  closeTo(jan1.extraPayGross, 28_293.75);
+  closeTo(jan1.pay, (150_900 / 15 + 28_293.75) * 0.87);
+  closeTo(jan1.pay, 33_367.7625);
 
   // В полном месяце сумма окладных частей всех смен всё равно равна окладу.
   const full = { ...settings, anchorDate: '2026-12-01' };
@@ -564,7 +802,7 @@ test('ночная смена на стыке месяцев: ставка бе�
   assert.equal(octShift.isNight, true);
   closeTo(octShift.nightHours, 8); // 22:00–24:00 31 октября + 00:00–06:00 1 ноября
   const rOct = (150_900 / 176) * 0.4;
-  const rNov = (150_900 / 160) * 0.4; // ноябрь 2026: 20 рабочих дней = 160 ч
+  const rNov = (150_900 / 159) * 0.4; // ноябрь 2026: 20 рабочих дней, 1 сокращённый = 159 ч
   closeTo(octShift.nightPayGross, 2 * rOct + 6 * rNov);
 
   // Октябрь: оклад делится на 31 смену по циклу (включая дни до старта графика),
@@ -584,8 +822,10 @@ test('ночная смена на стыке месяцев: ставка бе�
   closeTo(octStats.grossPlanned, 2 * basePerShift + 2 * rOct + 6 * rNov);
   assert.equal(novStats.shiftCount, 30);
   // Ночные часы ноября: 114 ч по ставке ноября + 6 ч смены 30 ноября уже по ставке декабря.
+  // Плюс праздничная смена 4 ноября (ночная, по ст. 112 ТК): доплата ×2 за 11,25 ч по ставке ноября.
   const rDec = (150_900 / 176) * 0.4;
-  closeTo(novStats.grossPlanned, 150_900 + 114 * rNov + 6 * rDec);
+  const novHolidayExtra = 2 * 11.25 * (150_900 / 159);
+  closeTo(novStats.grossPlanned, 150_900 + 114 * rNov + 6 * rDec + novHolidayExtra);
 });
 
 test('валидация и нормализация настроек: старые и новые поля', () => {
@@ -635,6 +875,31 @@ test('валидация и нормализация настроек: стар�
   assert.equal(fromForm.salary, 150_900);
   assert.equal(fromForm.regionalCoefficient, 1.3);
   assert.equal(fromForm.taxEnabled, true);
+
+  // Переработки и ручные правки графика: старые настройки получают пустые значения.
+  assert.deepEqual(normalized.overtimeDates, []);
+  assert.deepEqual(normalized.scheduleOverrides, {});
+  assert.equal(validateSettings({ ...baseSalary, overtimeDates: ['2026-12-31', '2027-01-10'] }), null);
+  assert.ok(validateSettings({ ...baseSalary, overtimeDates: '2026-12-31' }));
+  assert.ok(validateSettings({ ...baseSalary, overtimeDates: ['bad'] }));
+  assert.ok(validateSettings({ ...baseSalary, overtimeDates: ['2026-02-30'] }));
+  assert.equal(validateSettings({ ...baseSalary, scheduleOverrides: { '2026-12-31': 'off', '2027-01-10': 'day', '2027-01-12': 'night' } }), null);
+  assert.ok(validateSettings({ ...baseSalary, scheduleOverrides: 'off' }));
+  assert.ok(validateSettings({ ...baseSalary, scheduleOverrides: [] }));
+  assert.ok(validateSettings({ ...baseSalary, scheduleOverrides: { bad: 'day' } }));
+  assert.ok(validateSettings({ ...baseSalary, scheduleOverrides: { '2026-12-31': 'weekend' } }));
+  assert.deepEqual(
+    normalizeSettings({ ...baseSalary, overtimeDates: ['2026-12-31', 'bad', '2026-12-31', '2027-01-10', '2026-12-01'] }).overtimeDates,
+    ['2026-12-01', '2026-12-31', '2027-01-10']
+  );
+  assert.deepEqual(normalizeOvertimeDates(undefined), []);
+  assert.deepEqual(
+    normalizeScheduleOverrides({ '2026-12-31': 'off', bad: 'day', '2026-12-30': 'weekend', '2027-01-10': 'night', '2026-12-01': 'day' }),
+    { '2026-12-01': 'day', '2026-12-31': 'off', '2027-01-10': 'night' }
+  );
+  assert.deepEqual(normalizeScheduleOverrides(['day']), {});
+  assert.deepEqual(normalizeScheduleOverrides('off'), {});
+  assert.deepEqual(normalizeSettings({ ...baseSalary, scheduleOverrides: 'off' }).scheduleOverrides, {});
 });
 
 test('вспомогательные функции дат и времени', () => {

@@ -14,19 +14,33 @@ export const NIGHT_RATE = 0.4;
 export const NIGHT_START_HOUR = 22;
 export const NIGHT_END_HOUR = 6;
 
+/** Часы, которые засчитываются за смену при оплате праздников и переработок (12 ч минус 45 мин обеда). */
+export const CREDITED_SHIFT_HOURS = 11.25;
+
+/** Нерабочие праздничные дни по ст. 112 ТК РФ (месяц → числа месяца). */
+const HOLIDAY_DAYS_BY_MONTH = {
+  1: [1, 2, 3, 4, 5, 6, 7, 8],
+  2: [23],
+  3: [8],
+  5: [1, 9],
+  6: [12],
+  11: [4],
+};
+
 /** Районный коэффициент: допустимый диапазон (1 — без коэффициента). */
 export const COEFF_MIN = 1;
 export const COEFF_MAX = 5;
 
 /**
- * Число рабочих дней по производственному календарю РФ (40-часовая неделя).
- * Для месяцев из таблицы норма часов = рабочие дни × 8.
+ * Норма часов в месяц по производственному календарю РФ (40-часовая рабочая неделя).
+ * Значения взяты из производственных календарей КонсультантПлюс: учтены праздники,
+ * переносы выходных и предпраздничные сокращения на 1 час.
  * Для остальных лет используется приближение: будни месяца × 8.
  */
-const WORK_DAYS_BY_YEAR = {
-  2025: [17, 20, 21, 22, 18, 19, 23, 21, 22, 23, 19, 22],
-  2026: [15, 19, 21, 22, 19, 21, 23, 21, 22, 22, 20, 22],
-  2027: [15, 19, 22, 22, 19, 21, 22, 22, 22, 21, 20, 22],
+const WORK_HOURS_BY_YEAR = {
+  2025: [136, 160, 167, 175, 144, 151, 184, 168, 176, 184, 151, 176],
+  2026: [120, 152, 168, 175, 151, 167, 184, 168, 176, 176, 159, 176],
+  2027: [120, 151, 176, 175, 152, 167, 176, 176, 176, 168, 159, 176],
 };
 
 export function pad2(value) {
@@ -129,6 +143,51 @@ export function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
 }
 
+/** Нерабочий праздничный день по ст. 112 ТК РФ (фиксированные числа, без переносов). */
+export function isHolidayDateStr(dateStr) {
+  const p = partsFromDateStr(dateStr);
+  if (!p) return false;
+  const days = HOLIDAY_DAYS_BY_MONTH[p.month];
+  return Boolean(days && days.includes(p.day));
+}
+
+export function isHolidayDayNumber(dayNumber) {
+  return isHolidayDateStr(dateStrFromDayNumber(dayNumber));
+}
+
+const MAX_OVERTIME_DATES = 500;
+const SHIFT_OVERRIDE_VALUES = ['off', 'day', 'night'];
+
+/** Приводит список дат переработок к отсортированному списку уникальных дат YYYY-MM-DD. */
+export function normalizeOvertimeDates(list) {
+  if (!Array.isArray(list)) return [];
+  const unique = new Set();
+  for (const item of list) {
+    const p = partsFromDateStr(item);
+    if (p) unique.add(dateStrFromParts(p.year, p.month, p.day));
+  }
+  return [...unique].sort().slice(0, MAX_OVERTIME_DATES);
+}
+
+/**
+ * Ручные правки графика: дата → 'off' (удалить смену), 'day' или 'night' (добавить смену).
+ * Некорректные даты и значения отбрасываются.
+ */
+export function normalizeScheduleOverrides(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const unique = new Map();
+  for (const [key, val] of Object.entries(value)) {
+    if (!SHIFT_OVERRIDE_VALUES.includes(val)) continue;
+    const p = partsFromDateStr(key);
+    if (p) unique.set(dateStrFromParts(p.year, p.month, p.day), val);
+  }
+  const result = {};
+  for (const key of [...unique.keys()].sort().slice(0, MAX_OVERTIME_DATES)) {
+    result[key] = unique.get(key);
+  }
+  return result;
+}
+
 export function normalizeSettings(settings) {
   const source = settings && typeof settings === 'object' ? settings : {};
   const rateMode = ['salary', 'shift', 'hour'].includes(source.rateMode) ? source.rateMode : 'shift';
@@ -159,6 +218,10 @@ export function normalizeSettings(settings) {
     shiftStart: parseTimeStr(source.shiftStart) ? source.shiftStart : '09:00',
     nightStart: parseTimeStr(source.nightStart) ? source.nightStart : '20:00',
     anchorDate: partsFromDateStr(source.anchorDate) ? source.anchorDate : localDateStr(new Date()),
+    // Даты, вручную отмеченные как переработка (праздник/выходной): оплачиваются ×2 сверх оклада.
+    overtimeDates: normalizeOvertimeDates(source.overtimeDates),
+    // Ручные правки графика: удалённые и добавленные смены по конкретным датам.
+    scheduleOverrides: normalizeScheduleOverrides(source.scheduleOverrides),
   };
 }
 
@@ -203,6 +266,26 @@ export function validateSettings(settings) {
   }
   if (!parseTimeStr(settings.shiftStart)) return 'Укажите время начала смены';
   if (!partsFromDateStr(settings.anchorDate)) return 'Укажите дату начала графика';
+  if (settings.overtimeDates !== undefined) {
+    if (!Array.isArray(settings.overtimeDates)) return 'Некорректный список переработок';
+    if (settings.overtimeDates.length > MAX_OVERTIME_DATES) return 'Слишком много отмеченных переработок';
+    for (const item of settings.overtimeDates) {
+      if (!partsFromDateStr(item)) return 'Некорректная дата переработки';
+    }
+  }
+  if (settings.scheduleOverrides !== undefined) {
+    const overrides = settings.scheduleOverrides;
+    if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides)) {
+      return 'Некорректный список правок графика';
+    }
+    const entries = Object.entries(overrides);
+    if (entries.length > MAX_OVERTIME_DATES) return 'Слишком много правок графика';
+    for (const [date, value] of entries) {
+      if (!partsFromDateStr(date) || !SHIFT_OVERRIDE_VALUES.includes(value)) {
+        return 'Некорректная правка графика';
+      }
+    }
+  }
   return null;
 }
 
@@ -225,8 +308,8 @@ export function getMonthlyBaseGross(settings) {
 
 /** Норма часов в месяце (monthIndex — с нуля). */
 export function getMonthNormHours(year, monthIndex) {
-  const row = WORK_DAYS_BY_YEAR[year];
-  if (row) return row[monthIndex] * 8;
+  const row = WORK_HOURS_BY_YEAR[year];
+  if (row) return row[monthIndex];
   const total = daysInMonth(year, monthIndex);
   let workdays = 0;
   for (let day = 1; day <= total; day += 1) {
@@ -246,6 +329,16 @@ export function getMonthHourlyRate(settings, year, monthIndex) {
 /** Сколько стоит один ночной час до НДФЛ: 40% часовой ставки месяца. */
 export function getNightHourlyRate(settings, year, monthIndex) {
   return getMonthHourlyRate(settings, year, monthIndex) * NIGHT_RATE;
+}
+
+/**
+ * Доплата за одну смену в праздник или переработку (до НДФЛ): ×2 за 11,25 ч
+ * по часовой ставке месяца. Начисляется сверх оклада.
+ */
+export function getDoublePayExtraGross(settings, year, monthIndex) {
+  const s = normalizeSettings(settings);
+  if (s.rateMode !== 'salary') return 0;
+  return getMonthHourlyRate(s, year, monthIndex) * CREDITED_SHIFT_HOURS * 2;
 }
 
 function buildCycle(s) {
@@ -279,12 +372,29 @@ export function countShiftsInMonth(settings, year, monthIndex) {
   let count = 0;
   for (let day = 1; day <= total; day += 1) {
     const dayNumber = dayNumberFromParts(year, monthIndex + 1, day);
-    if (patternTypeAt(s, anchorDay, dayNumber)) count += 1;
+    if (monthShiftType(s, anchorDay, dayNumber)) count += 1;
   }
   return count;
 }
 
-/** Тип смены, начинающейся в указанный день: 'day', 'night' или null. */
+/** Тип смены с учётом ручной правки (для дней после старта графика). */
+function effectiveShiftType(s, anchorDay, dayNumber) {
+  if (dayNumber < anchorDay) return null;
+  const override = s.scheduleOverrides[dateStrFromDayNumber(dayNumber)];
+  if (override === 'off') return null;
+  if (override === 'day' || override === 'night') return override;
+  return patternTypeAt(s, anchorDay, dayNumber);
+}
+
+/** Тип смены для расчёта оклада по месяцу: правки применяются только к дням после старта. */
+function monthShiftType(s, anchorDay, dayNumber) {
+  const override = dayNumber >= anchorDay ? s.scheduleOverrides[dateStrFromDayNumber(dayNumber)] : undefined;
+  if (override === 'off') return null;
+  if (override === 'day' || override === 'night') return override;
+  return patternTypeAt(s, anchorDay, dayNumber);
+}
+
+/** Тип смены, начинающейся в указанный день, по циклу: 'day', 'night' или null. */
 export function getShiftTypeOnDay(settings, dayNumber) {
   const s = normalizeSettings(settings);
   const anchorDay = dayNumberFromDateStr(s.anchorDate);
@@ -387,21 +497,34 @@ export function getShiftPay(settings, dayNumber = null) {
 
 /**
  * Смена, начинающаяся в указанный календарный день, или null (выходной / до старта).
- * pay — сумма на руки; grossPay — до НДФЛ; basePayGross — окладная часть; nightPayGross — ночная доплата.
+ * pay — сумма на руки; grossPay — до НДФЛ; basePayGross — окладная часть;
+ * nightPayGross — ночная доплата; extraPayGross — доплата ×2 за праздник или переработку.
+ *
+ * В окладном режиме праздник по ст. 112 ТК или отметка «переработка» дают доплату
+ * ×2 за 11,25 ч сверх оклада. Ручные правки графика (scheduleOverrides) могут удалить
+ * плановую смену или добавить дневную/ночную смену; добавленная смена входит в число
+ * смен месяца, между которыми делится оклад.
  */
 export function getShiftOnDay(settings, dayNumber) {
   const s = normalizeSettings(settings);
   const anchorDay = dayNumberFromDateStr(s.anchorDate);
-  const type = getShiftTypeOnDay(s, dayNumber);
+  const type = effectiveShiftType(s, anchorDay, dayNumber);
   if (!type) return null;
 
   const dateStr = dateStrFromDayNumber(dayNumber);
+  const override = s.scheduleOverrides[dateStr];
+  const isManual = override === 'day' || override === 'night';
   const isNight = type === 'night';
+  const isHoliday = s.rateMode === 'salary' && isHolidayDateStr(dateStr);
+  const isOvertime = s.rateMode === 'salary' && s.overtimeDates.includes(dateStr);
+  const doublePay = isHoliday || isOvertime;
+
   const start = localDateTime(dateStr, isNight ? s.nightStart : s.shiftStart);
   const end = new Date(start.getTime() + s.shiftDurationMin * MINUTE_MS);
   const monthShiftCount = s.rateMode === 'salary' ? countShiftsInMonth(s, start.getFullYear(), start.getMonth()) : 0;
   const parts = getShiftPayParts(s, start, end, monthShiftCount);
-  const grossPay = parts.basePayGross + parts.nightPayGross;
+  const extraPayGross = doublePay ? getDoublePayExtraGross(s, start.getFullYear(), start.getMonth()) : 0;
+  const grossPay = parts.basePayGross + parts.nightPayGross + extraPayGross;
   const pay = netFromGross(s, grossPay);
 
   return {
@@ -409,12 +532,17 @@ export function getShiftOnDay(settings, dayNumber) {
     dateStr,
     type,
     isNight,
+    isManual,
+    isHoliday,
+    isOvertime,
+    doublePay,
     start,
     end,
     nightHours: parts.nightHours,
     nightSegments: parts.nightSegments,
     basePayGross: parts.basePayGross,
     nightPayGross: parts.nightPayGross,
+    extraPayGross,
     grossPay,
     pay,
     netPay: pay,
@@ -442,16 +570,9 @@ export function getNextShift(settings, now) {
   const cycleLength = buildCycle(s).length;
   let day = Math.max(todayNumber, anchorDay);
   const lastDay = day + cycleLength + 1;
-  const nowMs = now.getTime();
-
   while (day <= lastDay) {
-    const type = getShiftTypeOnDay(s, day);
-    if (type) {
-      const time = parseTimeStr(type === 'night' ? s.nightStart : s.shiftStart);
-      const p = partsFromDayNumber(day);
-      const startMs = new Date(p.year, p.month - 1, p.day, time.hours, time.minutes, 0, 0).getTime();
-      if (startMs > nowMs) return getShiftOnDay(s, day);
-    }
+    const shift = getShiftOnDay(s, day);
+    if (shift && shift.start.getTime() > now.getTime()) return shift;
     day += 1;
   }
   return null;
@@ -484,13 +605,13 @@ export function getShiftProgress(shift, now) {
 
 /**
  * Сколько уже начислено за конкретную смену к моменту now, до НДФЛ:
- * окладная часть — пропорционально прошедшему времени, ночные — по ночным часам.
+ * окладная часть и доплата ×2 — пропорционально прошедшему времени, ночные — по ночным часам.
  */
 export function getEarnedPartsForShift(shift, now) {
   const startMs = shift.start.getTime();
   const endMs = shift.end.getTime();
   const total = endMs - startMs;
-  const zero = { baseGross: 0, nightGross: 0, gross: 0, tax: 0, net: 0 };
+  const zero = { baseGross: 0, nightGross: 0, extraGross: 0, gross: 0, tax: 0, net: 0 };
   if (total <= 0) return zero;
   const nowMs = now.getTime();
   if (nowMs <= startMs) return zero;
@@ -498,6 +619,7 @@ export function getEarnedPartsForShift(shift, now) {
   const limit = Math.min(nowMs, endMs);
   const elapsed = limit - startMs;
   const baseGross = shift.basePayGross * (elapsed / total);
+  const extraGross = (shift.extraPayGross || 0) * (elapsed / total);
   let nightGross = 0;
   if (shift.nightSegments && shift.nightSegments.length) {
     for (const segment of shift.nightSegments) {
@@ -506,10 +628,10 @@ export function getEarnedPartsForShift(shift, now) {
       if (b > a) nightGross += (b - a) * segment.ratePerMs;
     }
   }
-  const gross = baseGross + nightGross;
+  const gross = baseGross + nightGross + extraGross;
   const taxRate = shift.taxRate || 0;
   const tax = gross * taxRate;
-  return { baseGross, nightGross, gross, tax, net: gross - tax };
+  return { baseGross, nightGross, extraGross, gross, tax, net: gross - tax };
 }
 
 /** Сколько уже начислено за конкретную смену к моменту now, до НДФЛ. */
@@ -545,7 +667,9 @@ export function getEarnedGrossInRange(settings, from, to, now) {
     const overlapEnd = Math.min(shiftEnd, endLimit);
     if (overlapEnd <= overlapStart) continue;
 
-    total += shift.basePayGross * ((overlapEnd - overlapStart) / duration);
+    const overlapRatio = (overlapEnd - overlapStart) / duration;
+    total += shift.basePayGross * overlapRatio;
+    total += (shift.extraPayGross || 0) * overlapRatio;
     if (shift.nightSegments && shift.nightSegments.length) {
       for (const segment of shift.nightSegments) {
         const a = Math.max(overlapStart, segment.startMs);
